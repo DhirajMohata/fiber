@@ -1,10 +1,10 @@
-// Command fiberlint reports request data that outlives its handler (see
-// package github.com/gofiber/fiber/v3/analyzer/requestlife). Add it as a tool
-// of the module that uses Fiber, so it matches the Fiber version there:
+// Command fiberlint reports Fiber request data that outlives its handler (see
+// analyzer/requestlife). Add it as a tool of your module so it matches your
+// Fiber version:
 //
 //	go get -tool github.com/gofiber/fiber/v3/cmd/fiberlint
 //
-// Then run it on its own:
+// Run it standalone:
 //
 //	go tool fiberlint ./...
 //

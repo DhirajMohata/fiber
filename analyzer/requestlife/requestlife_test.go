@@ -26,8 +26,8 @@ func Test_Analyzer_TooLarge(t *testing.T) {
 	analysistest.Run(t, analysistest.TestData(), newAnalyzer(0), "toolarge")
 }
 
-// Test_Related checks the related information of each diagnostic, which
-// points at the source of the data that escapes.
+// Test_Related checks that each diagnostic's related info points at the
+// source of the leaked data.
 func Test_Related(t *testing.T) {
 	t.Parallel()
 	got := map[int]string{}

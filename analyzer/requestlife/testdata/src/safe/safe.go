@@ -1,5 +1,5 @@
-// Package safe uses request data in ways that end within the handler, or
-// copies it first. The analyzer reports nothing here.
+// Package safe keeps request data inside the handler or copies it first.
+// Nothing here is reported.
 package safe
 
 import (
@@ -105,7 +105,7 @@ func register(a *fiber.App) {
 		return errors.New(c.Get("X"))
 	})
 	a.Get("/context", func(c fiber.Ctx) error {
-		// c.Context() is the user context, which outlives the handler on purpose.
+		// c.Context() is meant to outlive the handler.
 		go background(c.Context())
 		return nil
 	})
@@ -180,7 +180,7 @@ func register(a *fiber.App) {
 		return nil
 	})
 	a.Get("/in-flight", func(c fiber.Ctx) error {
-		// The entry is deleted again before the handler returns.
+		// Deleted again before the handler returns.
 		id := c.Params("id")
 		mu.Lock()
 		inFlight[id] = c
@@ -561,8 +561,7 @@ func handOver(c fiber.Ctx) error { // want handOver:"waits on param 0"
 	return nil
 }
 
-// holder runs expire unless release stops it first, as the proxy's upload
-// bound does.
+// holder runs expire unless release stops it first, like the proxy's upload bound.
 type holder struct {
 	path string
 	t    *time.Timer
@@ -585,7 +584,7 @@ func stopOn(ctx context.Context, stop chan struct{}) { // want stopOn:"never rea
 	}
 }
 
-// watcher is pgx's ctxwatch.ContextWatcher in short.
+// watcher is a cut-down pgx ctxwatch.ContextWatcher.
 type watcher struct {
 	unwatch  chan struct{}
 	canceled bool

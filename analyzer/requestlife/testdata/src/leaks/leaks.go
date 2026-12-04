@@ -494,8 +494,7 @@ func register(app *fiber.App) {
 		return nil
 	})
 	app.Get("/clone-in-place", func(c fiber.Ctx) error {
-		// The order of writes is not tracked, so the copy does not replace
-		// what Bind wrote.
+		// Write order isn't tracked, so the copy doesn't undo what Bind wrote.
 		var q query
 		if err := c.Bind().Query(&q); err != nil {
 			return err
@@ -562,8 +561,7 @@ type job struct{}
 
 func (job) Abandon() {}
 
-// controller's handler is registered as a method value, so every request
-// shares its fields.
+// controller's handler is a method value, so every request shares its fields.
 type controller struct {
 	cache map[string]string
 	last  string
@@ -575,8 +573,8 @@ func (h *controller) show(c fiber.Ctx) error { // want show:"param 1 -> param 0\
 	return nil
 }
 
-// typed is controller with a type parameter: the method value binds an
-// instance, which shares its body with the generic method.
+// typed is a generic controller: the method value binds an instance that
+// shares the generic method's body.
 type typed[T any] struct{ last string }
 
 func (h *typed[T]) show(c fiber.Ctx) error { // want show:"param 1 -> param 0\\.0"
@@ -634,3 +632,9 @@ type throttle struct{ n int }
 func (t *throttle) use() { t.n++ }
 
 func (*throttle) Wait() {}
+
+// Sibling handlers appending to one slice each get their own report.
+func siblings(app *fiber.App) {
+	app.Get("/a", func(c fiber.Ctx) error { queued = append(queued, c.Path()); return nil })   // want `c\.Path result outlives the request: stored in package-level variable queued`
+	app.Get("/b", func(c fiber.Ctx) error { queued = append(queued, c.Get("X")); return nil }) // want `c\.Get result outlives the request: stored in package-level variable queued`
+}

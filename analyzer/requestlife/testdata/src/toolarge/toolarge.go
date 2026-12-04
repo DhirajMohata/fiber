@@ -1,5 +1,5 @@
-// Package toolarge is checked with a work limit of zero, so every function
-// that looks at memory is too large to follow.
+// Package toolarge runs with a zero work limit, so any function touching
+// memory is too large.
 package toolarge
 
 import "github.com/gofiber/fiber/v3"

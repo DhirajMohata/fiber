@@ -36,9 +36,9 @@ jobs:
       golangci-lint-version: v2.14.0
 
   fiberlint:
-    # Runs the request lifetime analyzer over the non-test code (make fiberlint),
-    # and its tests without -race, since the race runs skip the one on real Fiber.
-    # Both load every dependency from source, so they need about 3 GB of memory.
+    # Runs fiberlint on non-test code (make fiberlint) and the analyzer tests
+    # without -race, since race runs skip Test_Analyzer_RealFiber.
+    # Both load every dependency from source: about 3 GB of memory.
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - name: Checkout

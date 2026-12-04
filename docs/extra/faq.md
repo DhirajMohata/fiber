@@ -220,4 +220,4 @@ The crash is decoupled from your handler in both time and call stack, so ordinar
 
 The fix is to detach the value before you keep it: copy it with `utils.CopyString` (or `strings.Clone`), or enable [`Immutable`](../api/fiber.md#immutable). A full reproduction is in [gofiber/fiber#4464](https://github.com/gofiber/fiber/issues/4464).
 
-The [`fiberlint`](../guide/request-lifetime.md) vet tool finds handlers that keep request data in package-level variables, shared structs or goroutines. It doesn't follow a header into an outgoing gRPC context, though, so for the case above look at where your handlers build the metadata.
+The [`fiberlint`](../guide/request-lifetime.md) vet tool finds handlers that keep request data in package-level variables, shared structs or goroutines. It doesn't follow a header into an outgoing gRPC context, though, so for this crash check where your handlers build the metadata.

@@ -1,11 +1,9 @@
-// Package requestlife defines an Analyzer that reports Fiber request data
-// that outlives the handler it was read in. The cmd/fiberlint command runs it
-// on its own or as a go vet tool.
-//
-// See https://docs.gofiber.io/guide/request-lifetime for what it reports.
+// Package requestlife reports Fiber request data that outlives its handler.
+// cmd/fiberlint runs it standalone or as a go vet tool.
 package requestlife
 
 import (
+	"cmp"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -42,9 +40,8 @@ Run with -immutable when the app sets fiber.Config{Immutable: true}.`
 // Analyzer reports Fiber request data that outlives its handler.
 var Analyzer = newAnalyzer(maxWork)
 
-// newAnalyzer returns a fresh Analyzer that gives up on a function after
-// looking at maxWork memory locations, so a test can set its flags or its
-// limit without touching Analyzer.
+// newAnalyzer builds a fresh Analyzer that gives up on a function after
+// maxWork memory locations, so tests can set flags or the limit freely.
 func newAnalyzer(maxWork int) *analysis.Analyzer {
 	a := &analysis.Analyzer{
 		Name:      "requestlife",
@@ -58,20 +55,21 @@ func newAnalyzer(maxWork int) *analysis.Analyzer {
 	return a
 }
 
-// checker holds the state of one pass.
+// checker is the per-pass state.
 type checker struct {
 	pass           *analysis.Pass
 	fiber          *fiberTypes
-	local          map[*ssa.Function]*summary // summaries of this package's functions, nil while one is being solved
+	local          map[*ssa.Function]*summary // nil while being solved
 	callExprs      map[token.Pos]*ast.CallExpr
 	reported       map[reportKey]bool
-	requestCallees map[*ssa.Function]bool            // functions called from inside a request
-	methodBinders  map[*ssa.Function][]*ssa.Function // the functions binding a handler method as a method value
+	requestCallees map[*ssa.Function]bool            // called from inside a request
+	methodBinders  map[*ssa.Function][]*ssa.Function // funcs binding a handler method as a method value
 	prog           *ssa.Program
-	funcs          []*ssa.Function // the package's functions, init and the literals inside them
-	maxWork        int             // see the maxWork constant
+	funcs          []*ssa.Function // includes init and nested literals
+	handlers       []ast.Node      // outermost handlers, by position
+	maxWork        int
 	immutable      bool
-	std            bool // the package is part of the standard library
+	std            bool // standard library package
 }
 
 func run(pass *analysis.Pass, immutable bool, maxWork int) error {
@@ -88,9 +86,8 @@ func run(pass *analysis.Pass, immutable bool, maxWork int) error {
 		maxWork:   maxWork,
 		std:       (pass.Module == nil || pass.Module.Path == "") && inStd(pass.Pkg),
 	}
-	// The SSA is built here rather than taken from buildssa, so it goes away
-	// with the pass: the driver keeps the result of a required analyzer until
-	// the whole run ends, which costs about a fifth of the memory.
+	// Build SSA here, not via buildssa: the driver keeps a required analyzer's
+	// result until the whole run ends, which costs about a fifth of the memory.
 	c.prog = ssa.NewProgram(pass.Fset, 0)
 	c.prog.SetNoReturn(cfgs.NoReturn)
 	for _, p := range pass.Pkg.Imports() {
@@ -107,7 +104,7 @@ func run(pass *analysis.Pass, immutable bool, maxWork int) error {
 			}
 		}
 	}
-	// init holds the function literals of package-level variables.
+	// init holds the literals of package-level vars.
 	c.funcs = append(c.funcs, withLiterals(pkg.Func("init"))...)
 	c.index()
 	for _, fn := range c.funcs {
@@ -119,9 +116,8 @@ func run(pass *analysis.Pass, immutable bool, maxWork int) error {
 	return nil
 }
 
-// inStd reports whether pkg, which is in no module, is part of the standard
-// library: its path, and those of all the packages it imports, have no dot in
-// their first element.
+// inStd reports whether a module-less pkg is std: neither it nor anything it
+// imports has a dot in its first path element.
 func inStd(pkg *types.Package) bool {
 	for p := range imports(pkg) {
 		if first, _, _ := strings.Cut(p.Path(), "/"); strings.Contains(first, ".") {
@@ -131,7 +127,7 @@ func inStd(pkg *types.Package) bool {
 	return true
 }
 
-// imports yields pkg and the packages it imports, directly or not, once each.
+// imports yields pkg and its transitive imports, once each.
 func imports(pkg *types.Package) iter.Seq[*types.Package] {
 	return func(yield func(*types.Package) bool) {
 		seen := map[*types.Package]bool{}
@@ -150,15 +146,14 @@ func imports(pkg *types.Package) iter.Seq[*types.Package] {
 	}
 }
 
-// summary returns what fn does with its parameters, or nil when it is not
-// known. Functions of this package are solved on first use, others come from
-// their facts.
+// summary returns what fn does with its parameters, or nil if unknown. Local
+// functions are solved on first use, others come from facts.
 func (c *checker) summary(fn *ssa.Function) *summary {
 	if fn.Origin() != nil {
 		fn = fn.Origin()
 	}
 	if s, ok := c.local[fn]; ok {
-		return s // nil while fn is being solved, so recursion is not followed
+		return s // nil mid-solve, so recursion stops here
 	}
 	if fn.Pkg != nil && fn.Pkg.Pkg == c.pass.Pkg {
 		if fn.Parent() != nil {
@@ -181,18 +176,17 @@ func (c *checker) summary(fn *ssa.Function) *summary {
 		return nil
 	}
 	if goroutinesCopy[obj.Pkg().Path()] {
-		// A copy, as the fact shares its slices with s.
+		// Clone first: s shares its slices with the stored fact.
 		s.Escapes = slices.DeleteFunc(slices.Clone(s.Escapes), func(e escape) bool { return e.Goroutine })
 	}
 	return s
 }
 
-// summarize reports the request data that escapes fn and its literals, and
-// returns fn's summary.
+// summarize reports leaks in fn and its literals and returns fn's summary.
 func (c *checker) summarize(fn *ssa.Function) *summary {
 	s := &summary{Arity: len(fn.Params)}
 	if len(fn.Params) == 0 && c.fiber.ctx == nil {
-		return s // no request data and no caller's data can reach fn
+		return s // neither request nor caller data can reach fn
 	}
 	r := newRegion(c, fn)
 	if !r.solve() {
@@ -213,9 +207,8 @@ func (c *checker) summarize(fn *ssa.Function) *summary {
 	return s
 }
 
-// opaque returns the summary of a function declared without a body, written
-// in assembly or linked from the runtime, like the clone maps.Clone calls:
-// each result may hold what any parameter does.
+// opaque summarizes a bodyless func (assembly, or linked from the runtime
+// like maps.Clone's clone): any result may hold any parameter.
 func opaque(fn *ssa.Function) *summary {
 	sig := fn.Signature
 	var all params
@@ -236,8 +229,7 @@ func opaque(fn *ssa.Function) *summary {
 	return s
 }
 
-// check reports the request data that escapes through instr, and records in
-// r.sum the parameters that do.
+// check reports what escapes through instr and records escaping params in r.sum.
 func (r *region) check(instr ssa.Instruction) {
 	switch in := instr.(type) {
 	case *ssa.Store:
@@ -268,11 +260,11 @@ func (r *region) check(instr ssa.Instruction) {
 	}
 }
 
-// deletedOnReturn reports whether the function running update deletes the key
-// it sets in a deferred call, as an in-flight registry does, so the entry only
-// stays in the map while the request runs. The delete is the deferred call
-// itself, in a deferred literal, or in a function of this package that
-// deletes its parameter from the same package-level map, as unregister(id).
+// deletedOnReturn reports whether update's function deletes the key it sets
+// in a defer, like an in-flight registry, so the entry only lives for the
+// request. The delete can be deferred directly, sit in a deferred literal, or
+// live in a local helper like unregister(id) that deletes its param from the
+// same global map.
 func (r *region) deletedOnReturn(update *ssa.MapUpdate) bool {
 	target := r.objects(update.Map)
 	key := keyOf(update.Key, nil)
@@ -333,15 +325,14 @@ func loadedGlobal(v ssa.Value) *ssa.Global {
 	return nil
 }
 
-// mapKey is a key a map is indexed with: a value, or what is loaded from a
-// variable.
+// mapKey is a map key: a value, or whatever is loaded from a variable.
 type mapKey struct {
 	v    ssa.Value
 	load bool
 }
 
-// keyOf returns the key v stands for, seen from outside the closure whose
-// captured variables are bound by closure, if any.
+// keyOf returns the key v stands for, mapping closure's free vars to their
+// bindings when closure is set.
 func keyOf(v ssa.Value, closure *ssa.MakeClosure) mapKey {
 	k := mapKey{v: v}
 	if u, ok := v.(*ssa.UnOp); ok && u.Op == token.MUL {
@@ -353,11 +344,9 @@ func keyOf(v ssa.Value, closure *ssa.MakeClosure) mapKey {
 	return k
 }
 
-// checkStore reports val if storing it at addr, extended by step, puts it
-// in memory that outlives the request: a package-level variable, or an object
-// shared across requests. A store into memory a parameter points to is
-// recorded in r.sum for the caller to judge. via names the callee that
-// stores, if it is not instr itself.
+// checkStore reports val if storing it at addr+step puts it in a global or in
+// an object shared across requests. Stores through a parameter go into r.sum
+// for the caller to judge. via names the storing callee, if it isn't instr.
 func (r *region) checkStore(instr ssa.Instruction, addr ssa.Value, step path, val info, via string) {
 	t := r.reach(val, r.c.handlerOf(instr.Parent()))
 	if t.empty() {
@@ -371,9 +360,8 @@ func (r *region) checkStore(instr ssa.Instruction, addr ssa.Value, step path, va
 	for _, l := range sortedLocs(r.of(addr).pts) {
 		switch obj := l.obj.(type) {
 		case *ssa.Global:
-			// The standard library keeps values in its own variables only to
-			// steer escape analysis, behind flags that are never set, as
-			// reflect and internal/abi do.
+			// std writes its own globals only to steer escape analysis,
+			// behind flags that are never set (reflect, internal/abi).
 			if global == "" && !r.c.std {
 				global = obj.Name()
 				if obj.Pkg.Pkg != r.c.pass.Pkg {
@@ -401,15 +389,14 @@ func (r *region) checkStore(instr ssa.Instruction, addr ssa.Value, step path, va
 	}
 }
 
-// checkCall reports request data a call lets escape: through a Fiber callback
-// that runs after the handler, or through a callee whose summary says so.
+// checkCall reports request data a call leaks, via a Fiber callback that runs
+// after the handler or via the callee's summary.
 func (r *region) checkCall(instr ssa.CallInstruction) {
 	call := instr.Common()
 	if fc, ok := r.c.fiber.classify(call); ok {
 		switch name := calleeName(call); name {
 		case "SendStreamWriter", "Hijack":
-			how := fmt.Sprintf("read by the %s callback, which runs after the handler returns", name)
-			r.leak(instr, r.readByFunc(call.Args[len(call.Args)-1]), escape{How: how}, "")
+			r.leakCallback(instr, name, false)
 		}
 		if t := r.bound(call, fc); !t.empty() {
 			r.checkStore(instr, call.Args[len(call.Args)-1], path{}, info{taint: t}, "")
@@ -430,15 +417,13 @@ func (r *region) checkCall(instr ssa.CallInstruction) {
 		if !strings.Contains(name, ".") {
 			name = callee.Object().Pkg().Name() + "." + name
 		}
-		how := fmt.Sprintf("read by the %s callback, which runs after the handler returns", name)
 		if !r.joined(instr, call.Args) {
-			r.leak(instr, r.readByFunc(call.Args[len(call.Args)-1]), escape{How: how, Goroutine: true}, "")
+			r.leakCallback(instr, name, true)
 		}
 		return
 	}
 	if callee := call.StaticCallee(); callee != nil && funcID(callee) == [2]string{fiberPath, "State.Set"} {
-		// The state lives as long as the app; it keeps values in a sync.Map, which
-		// summaries do not follow.
+		// State lives as long as the app, and summaries don't follow its sync.Map.
 		t := r.reachValue(call.Args[1])
 		t.join(r.reachValue(call.Args[2]))
 		r.leak(instr, t, escape{How: "stored in the app's State, which every request shares"}, "")
@@ -465,12 +450,18 @@ func (r *region) checkCall(instr ssa.CallInstruction) {
 	}
 }
 
+// leakCallback reports what call's callback, its last arg, reads when it runs
+// after the handler.
+func (r *region) leakCallback(instr ssa.CallInstruction, name string, goroutine bool) {
+	args := instr.Common().Args
+	how := fmt.Sprintf("read by the %s callback, which runs after the handler returns", name)
+	r.leak(instr, r.readByFunc(args[len(args)-1]), escape{How: how, Goroutine: goroutine}, "")
+}
+
 const fasthttpPath = "github.com/valyala/fasthttp"
 
-// callbacks lists, as funcID gives them, the functions outside Fiber that take
-// a callback to run after the handler returns, as Fiber's own SendStreamWriter
-// and Hijack do. Stopping the timer time.AfterFunc returns counts as waiting
-// for it.
+// callbacks are the non-Fiber funcs, keyed by funcID, whose callback runs after
+// the handler returns. Stopping an AfterFunc timer counts as waiting for it.
 var callbacks = map[[2]string]bool{
 	{fasthttpPath, "RequestCtx.Hijack"}:              true,
 	{fasthttpPath, "RequestCtx.SetBodyStreamWriter"}: true,
@@ -478,8 +469,20 @@ var callbacks = map[[2]string]bool{
 	{"time", "AfterFunc"}:                            true,
 }
 
-// funcID returns the package path of fn and its name, after its receiver's
-// type name for a method: "RequestCtx.Hijack".
+// calleeName returns the called function or method name, or "" for a func
+// value.
+func calleeName(call *ssa.CallCommon) string {
+	if call.IsInvoke() {
+		return call.Method.Name()
+	}
+	if fn := call.StaticCallee(); fn != nil {
+		return fn.Name()
+	}
+	return ""
+}
+
+// funcID returns fn's package path and name, prefixed by the receiver type
+// for methods: "RequestCtx.Hijack".
 func funcID(fn *ssa.Function) [2]string {
 	obj, ok := fn.Object().(*types.Func)
 	if !ok || obj.Pkg() == nil {
@@ -498,8 +501,8 @@ func funcID(fn *ssa.Function) [2]string {
 	return [2]string{obj.Pkg().Path(), name}
 }
 
-// calleeSummary returns the summary of call's static callee, or nil when it
-// has none or its arity does not match the call.
+// calleeSummary returns the static callee's summary, or nil if there is none
+// or its arity doesn't match the call.
 func (r *region) calleeSummary(call *ssa.CallCommon) *summary {
 	callee := call.StaticCallee()
 	if callee == nil {
@@ -511,21 +514,27 @@ func (r *region) calleeSummary(call *ssa.CallCommon) *summary {
 	return nil
 }
 
-// leak reports t at instr when it holds request data of the handler instr
-// runs in, and otherwise records its parameters as escaping in r.sum. via
-// names the callee it escapes through.
+// leak reports t at instr if it holds data from instr's own handler, otherwise
+// it records t's params as escaping in r.sum. via names the callee it leaks
+// through.
 func (r *region) leak(instr ssa.Instruction, t taint, e escape, via string) {
-	if t.src != nil && readIn(r.c.handlerOf(instr.Parent()), t.src) {
+	var src *source
+	for _, s := range t.srcs {
+		if readIn(r.c.handlerOf(instr.Parent()), s) && s.better(src) {
+			src = s
+		}
+	}
+	if src != nil {
 		pos := instr.Pos()
 		if call, ok := instr.(ssa.CallInstruction); ok && pos == call.Common().Pos() {
-			_, pos = r.c.callSite(call.Common()) // the start of the call, not its "("
+			_, pos = r.c.callSite(call.Common()) // the call's start, not its "("
 		}
-		r.c.report(pos, t.src, e.How, via)
+		r.c.report(pos, src, e.How, via)
 		return
 	}
 	for j := range t.params.all() {
-		// The standard library starts goroutines on a context.Context only
-		// to watch it, as context.WithCancel and database/sql do.
+		// std only starts goroutines on a context.Context to watch it
+		// (context.WithCancel, database/sql).
 		if e.Goroutine && r.c.std && isStdContext(r.root.Params[j].Type()) {
 			continue
 		}
@@ -536,8 +545,8 @@ func (r *region) leak(instr ssa.Instruction, t taint, e escape, via string) {
 	}
 }
 
-// sends reports whether a store at step from a value of type t puts the value
-// in a channel: t is one, or step leads into one.
+// sends reports whether storing at step from a t lands in a channel: t is one,
+// or step leads into one.
 func sends(t types.Type, step path) bool {
 	if _, ok := t.Underlying().(*types.Chan); ok {
 		return true
@@ -555,8 +564,8 @@ func sends(t types.Type, step path) bool {
 	return false
 }
 
-// outsideHow describes a write to obj, created outside the handler, by
-// its variable name if it has one.
+// outsideHow describes a write to obj, made outside the handler, by its
+// variable name when it has one.
 func outsideHow(verb string, obj ssa.Value) string {
 	switch obj := obj.(type) {
 	case *ssa.Parameter:
@@ -578,9 +587,8 @@ func outsideHow(verb string, obj ssa.Value) string {
 	return verb + " a value created outside the handler"
 }
 
-// heldIn returns the name of the variable holding obj, as m does after
-// m := map[string]int{}, if there is one: a variable obj is stored in, or one
-// a closure captures it as.
+// heldIn returns the variable holding obj (m in m := map[string]int{}): one
+// obj is stored in, or the name a closure captures it as.
 func heldIn(obj ssa.Value) (string, bool) {
 	for _, ref := range *obj.Referrers() {
 		switch ref := ref.(type) {
@@ -603,8 +611,8 @@ func heldIn(obj ssa.Value) (string, bool) {
 	return "", false
 }
 
-// varName returns the name of the variable a allocates, if it allocates one
-// rather than a composite literal or the array of a slice.
+// varName returns the variable a allocates, or false for a composite literal
+// or a slice's backing array.
 func varName(a *ssa.Alloc) (string, bool) {
 	scope := a.Parent().Pkg.Pkg.Scope().Innermost(a.Pos())
 	if scope == nil {
@@ -615,9 +623,9 @@ func varName(a *ssa.Alloc) (string, bool) {
 	return a.Comment, ok && v.Pos() == a.Pos()
 }
 
-// sharedAcrossRequests reports whether an object created in decl and written
-// in fn is shared by every request fn serves: fn runs in a request, and decl
-// neither runs in one nor is called from one.
+// sharedAcrossRequests reports whether an object made in decl and written in
+// fn is shared by all of fn's requests: fn runs in a request, decl doesn't and
+// isn't called from one.
 func (c *checker) sharedAcrossRequests(fn, decl *ssa.Function) bool {
 	if c.handlerOf(fn) == nil || c.handlerOf(decl) != nil {
 		return false
@@ -630,17 +638,17 @@ func (c *checker) sharedAcrossRequests(fn, decl *ssa.Function) bool {
 	return true
 }
 
-// sharedReceiver reports whether obj is the receiver of a handler method this
-// package binds as a method value, app.Get("/", h.Show), in a function no
-// request runs or calls: one receiver then serves every request.
+// sharedReceiver reports whether obj is the receiver of a handler bound as a
+// method value outside any request, app.Get("/", h.Show), so one receiver
+// serves every request.
 func (c *checker) sharedReceiver(obj ssa.Value) bool {
 	p, ok := obj.(*ssa.Parameter)
 	outside := func(fn *ssa.Function) bool { return !c.requestCallees[fn] }
 	return ok && isReceiver(p) && slices.ContainsFunc(c.methodBinders[p.Parent()], outside)
 }
 
-// boundHandler returns the handler method, func(fiber.Ctx) error, that instr
-// binds to its receiver as a method value, or nil.
+// boundHandler returns the func(fiber.Ctx) error method instr binds as a
+// method value, or nil.
 func (c *checker) boundHandler(instr ssa.Instruction) *ssa.Function {
 	mc, ok := instr.(*ssa.MakeClosure)
 	if !ok || len(mc.Bindings) != 1 {
@@ -659,12 +667,11 @@ func (c *checker) boundHandler(instr ssa.Instruction) *ssa.Function {
 		sig.Results().Len() != 1 || !isError(sig.Results().At(0).Type()) {
 		return nil
 	}
-	return c.prog.FuncValue(m.Origin()) // nil for an instance of a generic method
+	return c.prog.FuncValue(m.Origin()) // nil for generic method instances
 }
 
-// checkBoundHandler reports a handler method of another package, registered
-// here as a method value outside a request, that stores data from its context
-// into its receiver.
+// checkBoundHandler reports another package's handler method, bound here as a
+// method value outside a request, that stores context data in its receiver.
 func (r *region) checkBoundHandler(mc *ssa.MakeClosure) {
 	m := r.c.boundHandler(mc)
 	if m == nil || m.Pkg == nil || m.Pkg.Pkg == r.c.pass.Pkg || r.c.handlerOf(mc.Parent()) != nil || r.c.requestCallees[mc.Parent()] {
@@ -682,9 +689,8 @@ func isReceiver(p *ssa.Parameter) bool {
 	return p.Parent().Signature.Recv() != nil && p.Parent().Params[0] == p
 }
 
-// index records the call expressions by the position of
-// their "(", the functions called from inside a request, and the functions
-// outside one that bind each handler method as a method value.
+// index records call expressions by their "(", the functions called inside a
+// request, and the non-request functions binding each handler method value.
 func (c *checker) index() {
 	c.callExprs = map[token.Pos]*ast.CallExpr{}
 	for _, f := range c.pass.Files {
@@ -698,6 +704,9 @@ func (c *checker) index() {
 	c.requestCallees = map[*ssa.Function]bool{}
 	c.methodBinders = map[*ssa.Function][]*ssa.Function{}
 	for _, fn := range c.funcs {
+		if h := c.handlerOf(fn); h != nil && h == fn.Syntax() {
+			c.handlers = append(c.handlers, h)
+		}
 		inRequest := c.handlerOf(fn) != nil
 		for instr := range instrs(fn) {
 			if call, ok := instr.(ssa.CallInstruction); ok && inRequest && call.Common().StaticCallee() != nil {
@@ -707,10 +716,11 @@ func (c *checker) index() {
 			}
 		}
 	}
+	slices.SortFunc(c.handlers, func(a, b ast.Node) int { return cmp.Compare(a.Pos(), b.Pos()) })
 }
 
-// report reports src escaping at pos, as how says, once per line. via names
-// the callee it escapes through, if any.
+// report reports src escaping at pos, once per line. via names the callee it
+// escapes through, if any.
 func (c *checker) report(pos token.Pos, src *source, how, via string) {
 	p := c.pass.Fset.Position(pos)
 	key := reportKey{file: p.Filename, line: p.Line, src: src.pos}
@@ -718,11 +728,15 @@ func (c *checker) report(pos token.Pos, src *source, how, via string) {
 		return
 	}
 	c.reported[key] = true
-	ph := phrases[src.kind]
+	kind := src.kind
+	if kind == parsedSource {
+		kind = resultSource // only the lifetime differs
+	}
+	ph := phrases[kind]
 	subject := fmt.Sprintf(ph.subject, src.name)
 	if via != "" {
 		if src.kind == contextSource {
-			subject = "data from " + subject // the callee's summary does not say which
+			subject = "data from " + subject // the summary doesn't say which data
 		}
 		how = fmt.Sprintf("passed to %s, where it is %s", via, how)
 	}
@@ -733,29 +747,26 @@ func (c *checker) report(pos token.Pos, src *source, how, via string) {
 	})
 }
 
-const resultOf = "%s result"
-
-// phrases gives, for each kind of source, what a diagnostic calls the data and
-// what its related information says about the source, named by %s.
+// phrases holds, per source kind, the diagnostic's subject and related
+// message; %s is the source name.
 var phrases = [...]struct{ subject, related string }{
 	contextSource: {"context %s", "%s is reused for another request once the handler returns"},
-	resultSource:  {resultOf, "%s returns memory Fiber reuses after the handler"},
-	parsedSource:  {resultOf, "%s returns memory Fiber reuses after the handler"},
+	resultSource:  {"%s result", "%s returns memory Fiber reuses after the handler"},
 	boundSource:   {"data bound by %s", "%s binds strings that point into the request"},
 	handlerSource: {"data from the context of handler %s", "%s stores data from its context in its receiver"},
-	helperSource:  {resultOf, "%s returns request data"},
+	helperSource:  {"%s result", "%s returns request data"},
 }
 
-// reportKey identifies a report. A source is reported once per line, as the
-// call on the right of an assignment can let the same value escape too.
+// reportKey dedupes reports per source and line, since the call on an
+// assignment's right side can leak the same value again.
 type reportKey struct {
 	file string
 	line int
 	src  token.Pos
 }
 
-// handlerOf returns the syntax of the handler fn runs in, the outermost
-// function around it that takes a Fiber context, or nil.
+// handlerOf returns the syntax of the outermost function around fn that takes
+// a Fiber context, or nil.
 func (c *checker) handlerOf(fn *ssa.Function) ast.Node {
 	var handler ast.Node
 	for ; fn != nil; fn = fn.Parent() {
@@ -776,8 +787,7 @@ func (c *checker) takesContext(fn *ssa.Function) bool {
 	return slices.ContainsFunc(fn.Params, func(p *ssa.Parameter) bool { return c.fiber.isContext(p.Type()) })
 }
 
-// callSite returns the callee as written ("c.Get", "helpers.Remember") and
-// the position the call starts at.
+// callSite returns the callee as written ("c.Get") and where the call starts.
 func (c *checker) callSite(call *ssa.CallCommon) (string, token.Pos) {
 	if ce, ok := c.callExprs[call.Pos()]; ok {
 		return types.ExprString(ce.Fun), ce.Pos()

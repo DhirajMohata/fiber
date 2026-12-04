@@ -176,7 +176,7 @@ app := fiber.New(fiber.Config{
 
 For details, see [Immutable](./api/fiber.md#immutable) in the configuration reference and the [GetString and GetBytes](./api/app.md#getstring) helpers.
 
-To find values that are kept past their handler, run the [`fiberlint`](./guide/request-lifetime.md) vet tool on your code.
+To find values kept past their handler, run the [`fiberlint`](./guide/request-lifetime.md) vet tool.
 
 ## Explore the Ecosystem
 

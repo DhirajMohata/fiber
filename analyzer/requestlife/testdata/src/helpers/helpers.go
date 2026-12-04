@@ -31,8 +31,8 @@ func (h *Controller) Show(c fiber.Ctx) error { // want Show:"param 1 -> param 0.
 	return nil
 }
 
-// Group returns a WaitGroup the caller did not allocate, as errgroup.WithContext
-// does.
+// Group returns a WaitGroup the caller didn't allocate, like
+// errgroup.WithContext.
 func Group() (*sync.WaitGroup, error) { return new(sync.WaitGroup), nil }
 
 func Agent(c fiber.Ctx) string { return c.Get("User-Agent") } // want Agent:"result 0 <- param 0"

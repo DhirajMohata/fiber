@@ -13,11 +13,10 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-// Test_Analyzer_RealFiber runs the analyzer on a package built against the
-// real Fiber module, so the getter tables and the names it matches are tested
-// against Fiber itself and not only against the stubs. It builds SSA for every
-// dependency, which takes several GB under -race, so it is left out of the
-// race runs and the fiberlint CI job runs it without.
+// Test_Analyzer_RealFiber checks the getter tables and matched names against
+// the real Fiber module, not just the stubs. SSA for every dependency takes
+// several GB under -race, so race runs skip it and the fiberlint CI job runs
+// it without -race.
 func Test_Analyzer_RealFiber(t *testing.T) {
 	t.Parallel()
 	pkgs, err := packages.Load(&packages.Config{Mode: packages.LoadAllSyntax}, "./testdata/realfiber")

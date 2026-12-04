@@ -41,7 +41,7 @@ markdown:
 lint:
 	GOTOOLCHAIN=$(GOVERSION) go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0 run ./...
 
-## fiberlint: ⏳ Report request data kept past its handler (needs about 3 GB of memory)
+## fiberlint: ⏳ Find request data kept past its handler (about 3 GB of memory)
 .PHONY: fiberlint
 fiberlint:
 	GOTOOLCHAIN=$(GOVERSION) go run ./cmd/fiberlint -test=false ./...

@@ -12,10 +12,9 @@ import (
 	"github.com/gofiber/fiber/v3"
 )
 
-// notAliasing lists the methods of fiber.Ctx, fiber.Req and fiber.Res whose
-// results can hold pointers but never point into request memory, checked
-// against their implementations. A new method fails Test_GetterTables until
-// it is added here or to the tables in sources.go.
+// notAliasing lists Ctx, Req and Res methods whose results can hold pointers
+// but never point into request memory (checked against the code). A new method
+// fails Test_GetterTables until it lands here or in sources.go's tables.
 var notAliasing = map[string]string{
 	"Accepts":                  "returns one of the caller's offers",
 	"AcceptsCharsets":          "returns one of the caller's offers",
@@ -77,8 +76,8 @@ func Test_GetterTables(t *testing.T) {
 	}
 }
 
-// Test_FiberNames checks the other Fiber names the analyzer matches against the
-// real types, since the test stubs could drift from them.
+// Test_FiberNames checks other Fiber names the analyzer matches against the
+// real types, since test stubs can drift.
 func Test_FiberNames(t *testing.T) {
 	t.Parallel()
 	names := map[reflect.Type][]string{
@@ -96,12 +95,11 @@ func Test_FiberNames(t *testing.T) {
 	}
 }
 
-// The helpers in functionGetters, which reflection cannot look up by name.
+// Compile-time check for functionGetters; reflection can't find funcs by name.
 var _ = []any{fiber.DomainParam, fiber.GetReqHeader[string], fiber.Params[string], fiber.Query[string]}
 
-// mayPoint reports whether a value of type t can hold a pointer. Contexts are
-// tracked by their type, and times and done channels never point into a
-// request.
+// mayPoint reports whether a t can hold a pointer. Contexts are tracked by
+// type; times and done channels never point into a request.
 func mayPoint(t reflect.Type) bool {
 	if t.Implements(reflect.TypeFor[fiber.Ctx]()) || t == reflect.TypeFor[fiber.Req]() || t == reflect.TypeFor[fiber.Res]() ||
 		t == reflect.TypeFor[time.Time]() || t == reflect.TypeFor[<-chan struct{}]() {

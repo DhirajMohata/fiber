@@ -8,45 +8,44 @@ import (
 	"strings"
 )
 
-// summary is what a function does with the data its callers pass in. It is
-// exported as an object fact, so calls into other packages are judged by the
-// callee's body: strings.Clone has no Returns edge, strings.TrimSpace has one.
+// summary is what a func does with data its callers pass in. It's exported
+// as a fact, so calls into other packages are judged by the callee's body:
+// strings.Clone has no Returns edge, strings.TrimSpace has one.
 type summary struct {
-	// Returns[i] has bit j set when result i may hold data from parameter j.
+	// Returns[i] bit j: result i may hold data from param j.
 	Returns []params
-	// Fields[i][k], when present, has bit j set when field k of the struct
-	// result i may hold data from parameter j.
+	// Fields[i][k] bit j, if present: field k of struct result i may hold
+	// data from param j.
 	Fields [][]params
-	// Holds[i] has bit j set when result i may point to memory holding data
-	// from parameter j, as a constructor's result holds what it was given.
+	// Holds[i] bit j: result i may point to memory holding data from param j,
+	// like a constructor holding what it was given.
 	Holds []params
-	// Stores lists the parameters stored into memory another one points to.
+	// Stores lists params stored into memory another param points to.
 	Stores []storeEdge
-	// Escapes lists the parameters that reach a long-lived location.
+	// Escapes lists params that reach a long-lived location.
 	Escapes []escape
-	// Waits has bit j set when the function waits on what parameter j
-	// points to, as a Close method that waits for its goroutines does.
+	// Waits bit j: the func waits on what param j points to, like a Close
+	// that waits for its goroutines.
 	Waits params
-	// Unread has bit j set when the function never reads request data that
-	// parameter j could carry, so a goroutine running it does not either.
+	// Unread bit j: the func never reads request data param j could carry,
+	// so a goroutine running it doesn't either.
 	Unread params
-	// Arity is the number of parameters, the receiver included.
+	// Arity counts params, receiver included.
 	Arity int
 }
 
-// storeEdge records that the function stores data from parameter From at
-// Path inside the object parameter Into points to.
+// storeEdge records data from param From stored at Path in what param Into
+// points to.
 type storeEdge struct {
 	Path       path
 	Into, From int
 }
 
-// escape records that data from parameter Param escapes the request, as How
-// says.
+// escape records data from param Param escaping the request, as How says.
 type escape struct {
-	How       string // what happens to the value: "stored in package-level variable last"
+	How       string // e.g. "stored in package-level variable last"
 	Param     int
-	Goroutine bool // the value reaches a goroutine, which the caller may still wait for
+	Goroutine bool // reaches a goroutine the caller may still wait for
 }
 
 func (*summary) AFact() {}
@@ -92,16 +91,15 @@ func paramList(set params) string {
 	return strings.Join(names, ", ")
 }
 
-// params is a set of parameters, by index. Parameters from maxParams on are
-// never in it, so data from them is not tracked: functions that take that
-// many are rare, and generated.
+// params is a bitset of param indexes. Params from maxParams on aren't
+// tracked; funcs that big are rare and generated.
 type params uint64
 
 const maxParams = 64
 
 func (set params) has(i int) bool { return i < maxParams && set&(1<<i) != 0 }
 
-// with returns set with parameter i added, if it can hold it.
+// with returns set plus param i, if it fits.
 func (set params) with(i int) params {
 	if i >= maxParams {
 		return set
@@ -109,7 +107,7 @@ func (set params) with(i int) params {
 	return set | 1<<i
 }
 
-// all yields the parameters in set, in order.
+// all yields the params in set, in order.
 func (set params) all() iter.Seq[int] {
 	return func(yield func(int) bool) {
 		for rest := uint64(set); rest != 0; rest &= rest - 1 {

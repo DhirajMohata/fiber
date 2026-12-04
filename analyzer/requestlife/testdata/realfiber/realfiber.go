@@ -1,5 +1,5 @@
-// Package realfiber is checked against the real Fiber module, where the other
-// cases use stubs.
+// Package realfiber runs against the real Fiber module; the other cases use
+// stubs.
 package realfiber
 
 import (

@@ -1,50 +1,52 @@
 package requestlife
 
 import (
+	"cmp"
+	"go/ast"
 	"go/token"
 	"go/types"
 	"maps"
+	"slices"
 
 	"golang.org/x/tools/go/ssa"
 )
 
 const fiberPath = "github.com/gofiber/fiber/v3"
 
-// goroutinesCopy lists the Fiber packages whose goroutines read only copies:
-// the client copies the request before its transport goroutine starts.
+// goroutinesCopy lists Fiber packages whose goroutines only read copies: the
+// client copies the request before its transport goroutine starts.
 var goroutinesCopy = map[string]bool{fiberPath + "/client": true}
 
 // lifetime says how long a Fiber getter's result stays valid.
 type lifetime uint8
 
 const (
-	// unlessImmutable results point into request memory unless the app sets
-	// Config.Immutable, which makes Fiber copy them.
+	// unlessImmutable results alias request memory unless Config.Immutable
+	// makes Fiber copy them.
 	unlessImmutable lifetime = iota + 1
-	// always results are request-owned objects, or memory Immutable does not
-	// cover, whatever the config.
+	// always results are request-owned objects or memory Immutable doesn't
+	// cover.
 	always
-	// parsed results are request-owned objects parsed from the request, whose
-	// strings are new copies.
+	// parsed results are request-owned objects whose strings are fresh
+	// copies.
 	parsed
 )
 
-// queryMethod keys Query in the tables below, which all have one.
+// queryMethod is the Query key, shared by every table below.
 const queryMethod = "Query"
 
-// requestGetters lists the methods of fiber.Req whose results point into
-// memory Fiber or fasthttp reuses once the handler returns. It follows the
-// implementations rather than the godoc: UserAgent, Referer and Subdomains
-// alias the request as much as Get does. Methods missing here return copies,
-// constants or app-lifetime values (Method, Scheme, BaseURL, FullURL, Port,
-// CookieNames, AllCookies, Route), the caller's own arguments (Accepts), or
-// depend on the config (IP aliases a proxy header only with TrustProxy).
+// requestGetters lists fiber.Req methods whose results point into memory
+// Fiber or fasthttp reuses after the handler returns. Built from the code, not
+// the godoc: UserAgent, Referer and Subdomains alias just like Get. Anything
+// missing returns copies, constants, app-lifetime values, the caller's own
+// args (Accepts), or depends on config (IP aliases a proxy header only with
+// TrustProxy). sources_test.go lists them.
 var requestGetters = map[string]lifetime{
 	"AcceptEncoding": unlessImmutable,
 	"AcceptLanguage": unlessImmutable,
 	"Authorization":  unlessImmutable,
 	"Bearer":         unlessImmutable,
-	"Body":           unlessImmutable, // copied when a Content-Encoding is undone, aliased otherwise
+	"Body":           unlessImmutable, // copied when decoding a Content-Encoding, aliased otherwise
 	"BodyRaw":        unlessImmutable,
 	"Charset":        unlessImmutable,
 	"ContentType":    unlessImmutable,
@@ -84,13 +86,13 @@ var responseGetters = map[string]lifetime{
 	"GetHeaders":  unlessImmutable,
 	"OriginalURL": unlessImmutable,
 
-	"Body":       always, // the live response buffer, never copied
+	"Body":       always, // live response buffer, never copied
 	"Redirect":   always,
 	"RequestCtx": always,
 	"Response":   always,
 }
 
-// contextGetters is requestGetters for fiber.Ctx, whose Body, Get and
+// contextGetters is requestGetters for fiber.Ctx; its Body, Get and
 // ContentType are the request's.
 var contextGetters = func() map[string]lifetime {
 	m := map[string]lifetime{
@@ -107,9 +109,9 @@ var contextGetters = func() map[string]lifetime {
 	return m
 }()
 
-// functionGetters lists the package-level helpers that read the request. Only
-// their string results alias: Params, Query and GetReqHeader are generic, their
-// []byte instantiations copy, and other types are parsed into new values.
+// functionGetters lists package-level helpers that read the request. Only
+// string results alias: these are generic, the []byte versions copy and other
+// types get parsed into new values.
 var functionGetters = map[string]lifetime{
 	"DomainParam":  unlessImmutable,
 	"GetReqHeader": unlessImmutable,
@@ -117,13 +119,12 @@ var functionGetters = map[string]lifetime{
 	queryMethod:    unlessImmutable,
 }
 
-// bindMethods lists the fiber.Bind methods that write strings aliasing the request
-// into the value they are given. They convert with utils.UnsafeString whatever
-// the config, so Immutable does not cover them. URI is the exception: it binds
-// route parameters, which Immutable does copy. All also runs the query, header
-// and cookie binders. Form aliases a url-encoded body, the usual one; a
-// multipart body is parsed into new strings. Body is left out: it decodes
-// JSON, XML and the like into new values, and only hands form bodies to Form.
+// bindMethods lists fiber.Bind methods that write request-aliasing strings
+// into their argument. They use utils.UnsafeString regardless of config, so
+// Immutable doesn't help, except for URI: route params do get copied. All runs
+// the query, header and cookie binders too. Form aliases url-encoded bodies;
+// multipart ones become new strings. Body is left out: it decodes JSON, XML
+// etc. into new values and only hands form bodies to Form.
 var bindMethods = map[string]lifetime{
 	"All":        always,
 	"Cookie":     always,
@@ -134,10 +135,10 @@ var bindMethods = map[string]lifetime{
 	"URI":        unlessImmutable,
 }
 
-// fiberTypes is what the checker knows about the Fiber package the analyzed
-// code was compiled against.
+// fiberTypes is what the checker knows about the Fiber version the code was
+// built against.
 type fiberTypes struct {
-	ctx     *types.Interface // fiber.Ctx, nil when the package does not depend on Fiber
+	ctx     *types.Interface // nil when the package doesn't use Fiber
 	getters map[types.Type]map[string]lifetime
 }
 
@@ -165,8 +166,7 @@ func newFiberTypes(pkg *types.Package) *fiberTypes {
 	return f
 }
 
-// findFiber returns Fiber's package if it is pkg or one of its transitive
-// imports.
+// findFiber returns Fiber's package if it's pkg or a transitive import.
 func findFiber(pkg *types.Package) *types.Package {
 	for p := range imports(pkg) {
 		if p.Path() == fiberPath {
@@ -176,10 +176,9 @@ func findFiber(pkg *types.Package) *types.Package {
 	return nil
 }
 
-// isContext reports whether values of type t are a request's context: one of
-// Fiber's context types, or a custom context implementing fiber.Ctx. A handler
-// only receives those from Fiber's pool, so a parameter of such a type is a
-// request's context.
+// isContext reports whether t is a request context: a Fiber context type or a
+// custom one implementing fiber.Ctx. Handlers only get these from Fiber's
+// pool, so any param of such a type is a live request context.
 func (f *fiberTypes) isContext(t types.Type) bool {
 	if f.ctx == nil {
 		return false
@@ -187,11 +186,24 @@ func (f *fiberTypes) isContext(t types.Type) bool {
 	return f.getterTable(t) != nil || types.Implements(t, f.ctx)
 }
 
+// readsNone reports whether call reads no request data: len or cap, or a
+// context's Done, Err or Deadline (Fiber's ignore their receiver).
+func (r *region) readsNone(call *ssa.CallCommon) bool {
+	if b, ok := call.Value.(*ssa.Builtin); ok {
+		return b.Name() == "len" || b.Name() == "cap"
+	}
+	if !call.IsInvoke() || !isStdContext(call.Value.Type()) && !r.c.fiber.isContext(call.Value.Type()) {
+		return false
+	}
+	name := call.Method.Name()
+	return name == doneMethod || name == "Err" || name == "Deadline"
+}
+
 // getterTable returns the getter table for a Fiber context type, or nil.
 func (f *fiberTypes) getterTable(t types.Type) map[string]lifetime {
 	t = types.Unalias(t)
 	if ptr, ok := t.(*types.Pointer); ok {
-		// *DefaultCtx is a context, a *Ctx pointing at an interface is not.
+		// *DefaultCtx is a context; *Ctx (pointer to an interface) isn't.
 		if _, iface := ptr.Elem().Underlying().(*types.Interface); iface {
 			return nil
 		}
@@ -203,23 +215,23 @@ func (f *fiberTypes) getterTable(t types.Type) map[string]lifetime {
 	return nil
 }
 
-// fiberCall describes a call into the Fiber API as the table sees it.
+// fiberCall is how the tables see one call into Fiber's API.
 type fiberCall struct {
-	lifetime lifetime // what the results alias, zero for copies
-	binds    lifetime // what the strings a binder writes into its argument alias
-	strings  bool     // only string results alias (the generic helpers)
-	identity bool     // App.GetString and App.GetBytes: the result is the argument unless Immutable
+	lifetime lifetime // what results alias, zero for copies
+	binds    lifetime // what strings a binder writes into its arg alias
+	strings  bool     // only string results alias (generic helpers)
+	identity bool     // App.GetString/GetBytes: returns the arg unless Immutable
 }
 
-// classify returns how a call into Fiber's own API treats request data, and
-// false for calls the table does not describe, which are left to summaries.
+// classify returns how a Fiber API call treats request data, or false for
+// calls the tables don't cover; summaries handle those.
 func (f *fiberTypes) classify(call *ssa.CallCommon) (fiberCall, bool) {
 	var fn *types.Func
 	if call.IsInvoke() {
 		fn = call.Method
 	} else if callee := call.StaticCallee(); callee != nil && len(callee.FreeVars) == 0 {
-		// A method value's wrapper has its receiver bound rather than passed,
-		// so the table does not apply to it.
+		// A method value wrapper binds its receiver instead of taking it,
+		// so the table doesn't fit.
 		if obj, ok := callee.Object().(*types.Func); ok {
 			fn = obj
 		}
@@ -235,7 +247,7 @@ func (f *fiberTypes) classify(call *ssa.CallCommon) (fiberCall, bool) {
 			return fiberCall{identity: true}, true
 		}
 		if isNamed(recv.Type(), "Bind") {
-			return fiberCall{binds: bindMethods[fn.Name()]}, true // the others decode into new values
+			return fiberCall{binds: bindMethods[fn.Name()]}, true // the rest decode into new values
 		}
 		return fiberCall{}, false
 	}
@@ -245,38 +257,48 @@ func (f *fiberTypes) classify(call *ssa.CallCommon) (fiberCall, bool) {
 	return fiberCall{}, false
 }
 
-// isNamed reports whether t, or what it points to, is the Fiber type name.
-func isNamed(t types.Type, name string) bool {
-	if ptr, ok := types.Unalias(t).(*types.Pointer); ok {
-		t = ptr.Elem()
-	}
-	named, ok := types.Unalias(t).(*types.Named)
-	return ok && named.Obj().Name() == name && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == fiberPath
-}
-
 // sourceKind says what a source hands out.
 type sourceKind uint8
 
 const (
 	contextSource sourceKind = iota // the context itself
 	resultSource                    // the result of a getter
-	parsedSource                    // the result of a parsed getter, whose strings are copies
+	parsedSource                    // a parsed getter's result; its strings are copies
 	boundSource                     // what a binder wrote into the caller's value
-	handlerSource                   // a handler method of another package that keeps data in its receiver
-	helperSource                    // the result of a function that read it from a context it was given
+	handlerSource                   // another package's handler method that keeps data in its receiver
+	helperSource                    // result of a func that read it from a context passed in
 )
 
-// source is where request data enters a function: a Fiber context, or a call
-// that read request memory through one.
+// source is where request data enters a func: a Fiber context or a call that
+// read request memory through one.
 type source struct {
-	name string // "c" for a context, "c.Get" for a call
-	pos  token.Pos
-	kind sourceKind
+	name  string // "c" for a context, "c.Get" for a call
+	pos   token.Pos
+	scope token.Pos // the handler that read it, or NoPos
+	kind  sourceKind
 }
 
-// better reports whether s names request data more usefully than old: data
-// read from the context over the context itself, and otherwise the earliest
-// source, so diagnostics do not depend on the order the fixpoint finds them.
+// newSource returns a source at pos, scoped to the handler around it.
+func (c *checker) newSource(name string, pos token.Pos, kind sourceKind) *source {
+	scope := token.NoPos
+	i, found := slices.BinarySearchFunc(c.handlers, pos, func(h ast.Node, p token.Pos) int { return cmp.Compare(h.Pos(), p) })
+	if !found {
+		i--
+	}
+	if i >= 0 && pos < c.handlers[i].End() {
+		scope = c.handlers[i].Pos()
+	}
+	return &source{name: name, pos: pos, scope: scope, kind: kind}
+}
+
+// kindIs returns a predicate for sources of kind k.
+func kindIs(k sourceKind) func(*source) bool {
+	return func(s *source) bool { return s.kind == k }
+}
+
+// better reports whether s is a more useful source than old: data read from
+// the context beats the context itself, then the earliest wins, so diagnostics
+// don't depend on fixpoint order.
 func (s *source) better(old *source) bool {
 	switch {
 	case s == nil:
@@ -313,13 +335,15 @@ func (r *region) fiberResults(call *ssa.CallCommon, fc fiberCall) []result {
 		typ := sig.Results().At(i).Type()
 		switch {
 		case r.c.fiber.isContext(typ) || isNamed(typ, "Bind"):
-			// c.Status(200), c.Bind().WithoutAutoHandling() and the like return
-			// their receiver.
+			// Chainers like c.Status(200) return their receiver.
 			results[i].val = info{taint: from}
 		case r.live(fc.lifetime) && !isError(typ) && (!fc.strings || isString(typ)):
 			t := r.derive(call, from, resultSource)
-			if fc.lifetime == parsed && t.src != nil {
-				t.src = &source{name: t.src.name, pos: t.src.pos, kind: parsedSource}
+			if fc.lifetime == parsed {
+				t.srcs = slices.Clone(t.srcs)
+				for i, s := range t.srcs {
+					t.srcs[i] = &source{name: s.name, pos: s.pos, scope: s.scope, kind: parsedSource}
+				}
 			}
 			results[i].val = info{taint: t}
 		}
@@ -327,24 +351,24 @@ func (r *region) fiberResults(call *ssa.CallCommon, fc fiberCall) []result {
 	return results
 }
 
-// live reports whether memory of the given lifetime is reused after the
-// handler under the analyzed configuration.
+// live reports whether memory with lifetime lt gets reused after the handler
+// under the analyzed config.
 func (r *region) live(lt lifetime) bool {
 	return lt == always || lt == parsed || lt == unlessImmutable && !r.c.immutable
 }
 
-// bound returns the request data a binder call writes into its last argument.
+// bound returns the request data a binder call writes into its last arg.
 func (r *region) bound(call *ssa.CallCommon, fc fiberCall) taint {
 	from := r.receiver(call)
 	if fc.binds == 0 || !r.live(fc.binds) || from.empty() {
 		return taint{}
 	}
 	name, pos := r.c.callSite(call)
-	return taint{src: &source{name: name, pos: pos, kind: boundSource}, params: from.params}
+	return taint{srcs: []*source{r.c.newSource(name, pos, boundSource)}, params: from.params}
 }
 
-// receiver returns the request data held by the context a Fiber call works on:
-// its receiver, a *Bind, or a context passed to a package-level helper.
+// receiver returns the request data of the context a Fiber call works on: its
+// receiver, a *Bind, or a context passed to a package-level helper.
 func (r *region) receiver(call *ssa.CallCommon) taint {
 	var t taint
 	if call.IsInvoke() {
@@ -358,13 +382,17 @@ func (r *region) receiver(call *ssa.CallCommon) taint {
 	return t
 }
 
-// derive turns a context flowing into a call's result into data read by that
-// call, a getter or another function, so the diagnostic names the call that
-// produced it.
+// derive renames a context flowing into a call's result as data read by that
+// call, so the diagnostic points at the call.
 func (r *region) derive(call *ssa.CallCommon, t taint, kind sourceKind) taint {
-	if t.src != nil && t.src.kind == contextSource {
+	if slices.ContainsFunc(t.srcs, kindIs(contextSource)) {
 		name, pos := r.c.callSite(call)
-		t.src = &source{name: name, pos: pos, kind: kind}
+		t.srcs = slices.Clone(t.srcs)
+		for i, s := range t.srcs {
+			if s.kind == contextSource {
+				t.srcs[i] = r.c.newSource(name, pos, kind)
+			}
+		}
 	}
 	return t
 }

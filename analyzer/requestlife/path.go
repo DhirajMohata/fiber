@@ -11,19 +11,17 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// loc is a path into an abstract object: an allocation, package-level
-// variable or parameter of the region, or a call whose results point to
-// memory.
+// loc is a path into an abstract object: an alloc, global or param of the
+// region, or a call whose results point to memory.
 type loc struct {
 	obj  ssa.Value
 	path path
 }
 
-// path is a list of steps into an object. A loop such as n = n.next would
-// grow paths forever, so they stop at maxSteps, and Deep marks the steps past
-// that bound, which collapse into one: deep locations of one object may share
-// contents but never mix with shallower ones. The fields are exported for
-// the gob encoding of facts, whose stores carry paths.
+// path is a list of steps into an object. Loops like n = n.next would grow it
+// forever, so it stops at maxSteps and Deep collapses everything past that:
+// deep locations of one object may share contents but never mix with
+// shallower ones. Fields are exported because facts are gob-encoded.
 type path struct {
 	Steps [maxSteps]step
 	Len   uint8
@@ -41,20 +39,20 @@ type stepKind uint8
 const (
 	fieldStep  stepKind = iota + 1 // field N of a struct, ".N"
 	elemStep                       // element N, "[N]"
-	anyStep                        // an element whose index is not known, "[*]"
-	derefStep                      // what the pointer here points to, "*"
-	resultStep                     // the memory result N of a call points to, "#N"
+	anyStep                        // unknown index, "[*]"
+	derefStep                      // behind the pointer here, "*"
+	resultStep                     // memory call result N points to, "#N"
 )
 
 const maxSteps = 4
 
 var (
-	anyElem   = pathOf(anyStep, 0)   // an element whose index is not known
-	derefPath = pathOf(derefStep, 0) // all the memory behind a pointer
+	anyElem   = pathOf(anyStep, 0)   // unknown index
+	derefPath = pathOf(derefStep, 0) // everything behind a pointer
 )
 
-// pathOf returns the path of one step. An index too large for a step, which
-// only a constant index into an array can be, is taken as any element.
+// pathOf returns a one-step path. An index too big for int32 (only a constant
+// array index can be) becomes any element.
 func pathOf(kind stepKind, i int) path {
 	if i < 0 || i > math.MaxInt32 {
 		kind, i = anyStep, 0
@@ -66,14 +64,14 @@ func (p *path) steps() []step {
 	return p.Steps[:p.Len]
 }
 
-// ended reports whether nothing can follow p: it is deep, or it reaches
-// memory behind a pointer the region did not set, which is not known in any
-// detail, so everything reachable from there is one location.
+// ended reports whether nothing can follow p: it's deep, or it's behind a
+// pointer the region didn't set, where we know nothing, so all of it is one
+// location.
 func (p *path) ended() bool {
 	return p.Deep || p.Len > 0 && p.Steps[p.Len-1].Kind == derefStep
 }
 
-// then appends q to p, within maxSteps.
+// then appends q to p, capped at maxSteps.
 func (p path) then(q path) path {
 	for _, st := range q.steps() {
 		if p.ended() {
@@ -112,9 +110,9 @@ func (p path) String() string {
 	return strings.Join(parts, "")
 }
 
-// at returns the location p leads to from l, and false when the memory at l
-// has no such field or element: a location only an imprecise merge of
-// unrelated values could produce.
+// at returns the location p leads to from l, or false when l's memory has no
+// such field or element (only an imprecise merge of unrelated values gets
+// there).
 func (r *region) at(l loc, p path) (loc, bool) {
 	t := r.typeAt(l)
 	for _, st := range p.steps() {
@@ -129,7 +127,7 @@ func (r *region) at(l loc, p path) (loc, bool) {
 	return loc{obj: l.obj, path: l.path.then(p)}, true
 }
 
-// typeAt returns the type of the memory at l, or nil when it is not known.
+// typeAt returns the type of the memory at l, or nil if unknown.
 func (r *region) typeAt(l loc) types.Type {
 	if t, ok := r.memTypes[l]; ok {
 		return t
@@ -152,7 +150,7 @@ func (r *region) typeAt(l loc) types.Type {
 	return t
 }
 
-// objectType returns the type of the memory an object is.
+// objectType returns the type of an object's memory.
 func objectType(obj ssa.Value) types.Type {
 	switch obj := obj.(type) {
 	case *ssa.Alloc, *ssa.Global, *ssa.Parameter:
@@ -164,7 +162,7 @@ func objectType(obj ssa.Value) types.Type {
 		return obj.Type()
 	case *ssa.Call:
 		if _, ok := obj.Call.Value.(*ssa.Builtin); ok {
-			return obj.Type() // the new array of an append
+			return obj.Type() // append's new array
 		}
 		return nil // reached through "#i"
 	default:
@@ -172,8 +170,8 @@ func objectType(obj ssa.Value) types.Type {
 	}
 }
 
-// resultMemory returns the type of the memory result i of a call points to,
-// and nil when the result is not a pointer.
+// resultMemory returns the type call result i points to, or nil if it's not
+// a pointer.
 func resultMemory(obj ssa.Value, i int) types.Type {
 	call, ok := obj.(*ssa.Call)
 	if !ok {
@@ -185,8 +183,8 @@ func resultMemory(obj ssa.Value, i int) types.Type {
 	return nil
 }
 
-// stepType returns the type st leads to from memory of type t, nil when it is
-// unknown, and false when memory of type t has no such step.
+// stepType returns the type st leads to from a t (nil if unknown), and false
+// when a t has no such step.
 func stepType(t types.Type, st step) (types.Type, bool) {
 	switch st.Kind {
 	case fieldStep:
@@ -215,12 +213,12 @@ func stepType(t types.Type, st step) (types.Type, bool) {
 		}
 		return nil, !concrete(t)
 	default:
-		return nil, true // not known
+		return nil, true // unknown
 	}
 }
 
-// pointee returns the type of the memory a value of type t addresses: what
-// a pointer points to, or the array behind a slice. It is nil otherwise.
+// pointee returns the memory type a t addresses: a pointer's target or the
+// array behind a slice; nil otherwise.
 func pointee(t types.Type) types.Type {
 	switch u := t.Underlying().(type) {
 	case *types.Pointer:
@@ -232,8 +230,8 @@ func pointee(t types.Type) types.Type {
 	}
 }
 
-// sameLayout reports whether memory of type t can be addressed as want: the
-// same type up to names, or an array behind a slice of its elements.
+// sameLayout reports whether a t can be addressed as want: same type up to
+// names, or an array behind a slice of its elements.
 func sameLayout(t, want types.Type) bool {
 	if types.Identical(t.Underlying(), want.Underlying()) {
 		return true
@@ -243,8 +241,8 @@ func sameLayout(t, want types.Type) bool {
 	return isSlice && isArray && types.Identical(a.Elem(), s.Elem())
 }
 
-// concrete reports whether t has a fixed layout: not an interface or a type
-// parameter, whose memory can be anything.
+// concrete reports whether t has a fixed layout, i.e. isn't an interface or
+// type param.
 func concrete(t types.Type) bool {
 	switch t.Underlying().(type) {
 	case *types.Interface, *types.TypeParam:
@@ -254,30 +252,29 @@ func concrete(t types.Type) bool {
 	}
 }
 
-// overlaps reports whether the locations at paths p and q of one object can
-// share memory: no step of their common part names different fields or
-// different known elements.
+// overlaps reports whether paths p and q of one object can share memory: no
+// common step names different fields or known elements.
 func overlaps(p, q path) bool {
 	_, ok := match(p, q)
 	return ok
 }
 
-// within reports whether what was stored at path q is part of the value at
-// path p: the two overlap, and q does not lie behind a pointer stored in p.
+// within reports whether what's stored at q is part of the value at p: they
+// overlap and q isn't behind a pointer stored in p.
 func within(p, q path) bool {
 	rest, ok := match(p, q)
 	return ok && !slices.ContainsFunc(rest, func(st step) bool { return st.Kind == derefStep })
 }
 
-// match walks the common part of p and q and returns the rest of q, or false
-// when a step of the common part differs. Deep steps come after maxSteps, so
-// they are never part of it.
+// match walks the common prefix of p and q and returns the rest of q, or
+// false if a shared step differs. Deep steps sit past maxSteps, so they never
+// take part.
 func match(p, q path) ([]step, bool) {
 	n := min(p.Len, q.Len)
 	for i := range n {
 		a, b := p.Steps[i], q.Steps[i]
 		if a != b && (a.Kind != anyStep || !b.isElem()) && (b.Kind != anyStep || !a.isElem()) {
-			return nil, false // a known element differs from another, unless one is any
+			return nil, false // two known elements differ, and neither is any
 		}
 	}
 	return q.Steps[n:q.Len], true
@@ -287,9 +284,8 @@ func (st step) isElem() bool {
 	return st.Kind == elemStep || st.Kind == anyStep
 }
 
-// element returns the path for an index into x: the element itself when the
-// index is a constant and x starts at its array's first element, any element
-// otherwise.
+// element returns the path for an index into x: that exact element when the
+// index is constant and x starts at its array's first element, any otherwise.
 func element(x, index ssa.Value) path {
 	if c, ok := index.(*ssa.Const); ok && c.Value != nil && c.Value.Kind() == constant.Int && fromStart(x) {
 		if i, exact := constant.Int64Val(c.Value); exact {
@@ -299,8 +295,8 @@ func element(x, index ssa.Value) path {
 	return anyElem
 }
 
-// fromStart reports whether x addresses its memory from the first element: a
-// pointer to an array, a new slice, or a slice of one of them from index 0.
+// fromStart reports whether x starts at its memory's first element: an array
+// pointer, a new slice, or a 0-based slice of one.
 func fromStart(x ssa.Value) bool {
 	switch x := x.(type) {
 	case *ssa.Slice:
@@ -315,7 +311,7 @@ func fromStart(x ssa.Value) bool {
 	}
 }
 
-// emptyCap reports whether v is a slice expression with a capacity of zero.
+// emptyCap reports whether v is a slice expr with zero capacity.
 func emptyCap(v ssa.Value) bool {
 	s, ok := v.(*ssa.Slice)
 	return ok && s.Max != nil && isZero(s.Max)

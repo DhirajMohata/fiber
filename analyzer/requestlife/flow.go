@@ -14,20 +14,28 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// taint is the request data a value may hold in its own bytes: a string or
-// byte slice viewing request memory, the context itself, or data a parameter
-// of the summarized function brought in.
+// taint is request data a value holds in its own bytes: a string or []byte
+// viewing request memory, the context itself, or data from a parameter.
 type taint struct {
-	src    *source // the earliest request source found to reach it
-	params params  // data from the parameters of the function being summarized
+	srcs   []*source // the best source from each handler that reaches it
+	params params    // params of the summarized func it came from
 }
 
-func (t taint) empty() bool { return t.src == nil && t.params == 0 }
+func (t taint) empty() bool { return len(t.srcs) == 0 && t.params == 0 }
 
 func (t *taint) join(u taint) bool {
 	changed := false
-	if u.src.better(t.src) {
-		t.src = u.src
+	for _, s := range u.srcs {
+		i := slices.IndexFunc(t.srcs, func(old *source) bool { return old.scope == s.scope })
+		switch {
+		case i < 0:
+			t.srcs = append(slices.Clip(t.srcs), s)
+		case s.better(t.srcs[i]):
+			t.srcs = slices.Clone(t.srcs) // other taints share the slice
+			t.srcs[i] = s
+		default:
+			continue
+		}
 		changed = true
 	}
 	if p := t.params | u.params; p != t.params {
@@ -37,8 +45,8 @@ func (t *taint) join(u taint) bool {
 	return changed
 }
 
-// info is what a value, or the contents of a location, may hold: request data
-// of its own and the locations it may point to.
+// info is what a value or location may hold: its own request data plus the
+// locations it may point to.
 type info struct {
 	pts map[loc]bool
 	taint
@@ -60,8 +68,7 @@ func (i *info) join(j info) bool {
 	return changed
 }
 
-// sortedLocs returns the locations in source order, so that what is reported
-// does not depend on map iteration.
+// sortedLocs sorts by source position so reports don't depend on map order.
 func sortedLocs(set map[loc]bool) []loc {
 	return slices.SortedFunc(maps.Keys(set), func(a, b loc) int {
 		return cmp.Or(cmp.Compare(a.obj.Pos(), b.obj.Pos()), strings.Compare(a.path.String(), b.path.String()))
@@ -72,26 +79,25 @@ func pointsTo(l loc) info {
 	return info{pts: map[loc]bool{l: true}}
 }
 
-// region is a declared function together with the function literals inside
-// it. They are solved as one, so a literal that writes a variable it captured
-// changes what the enclosing function later reads from it.
+// region is a declared function plus the literals inside it, solved as one so
+// a literal writing a captured variable changes what the outer func reads.
 type region struct {
 	c      *checker
 	root   *ssa.Function
 	member map[*ssa.Function]bool // root and its literals
-	// alias maps a free variable to the values captured for it, and a
-	// parameter of a literal called in the region to the arguments passed.
+	// alias maps a free variable to its captured values, and a param of a
+	// literal called in the region to the args passed.
 	alias    map[ssa.Value][]ssa.Value
 	vals     map[ssa.Value]*info          // what each value may hold
 	mem      map[ssa.Value]map[path]*info // what each object holds, by path
 	rets     map[*ssa.Function][]result
-	reached  map[ssa.Value]taint                    // reachValue's results during one pass
-	memTypes map[loc]types.Type                     // the type of the memory at a location, nil when unknown
+	reached  map[ssa.Value]taint                    // reachValue cache, reset each pass
+	memTypes map[loc]types.Type                     // nil when unknown
 	joins    map[ssa.Instruction]map[ssa.Value]bool // what instructions wait on, once solved
-	sum      *summary                               // root's summary, filled in by check
-	funcs    []*ssa.Function                        // the members, root first
-	changed  bool                                   // whether the current pass added anything
-	work     int                                    // memory locations looked at, bounded by maxWork
+	sum      *summary                               // root's summary, set by check
+	funcs    []*ssa.Function                        // root first
+	changed  bool                                   // this pass added something
+	work     int                                    // locations looked at, capped by maxWork
 }
 
 func newRegion(c *checker, root *ssa.Function) *region {
@@ -136,8 +142,7 @@ func newRegion(c *checker, root *ssa.Function) *region {
 	return r
 }
 
-// withLiterals returns fn followed by the function literals inside it, at any
-// depth.
+// withLiterals returns fn and every literal nested in it.
 func withLiterals(fn *ssa.Function) []*ssa.Function {
 	funcs := []*ssa.Function{fn}
 	for _, anon := range fn.AnonFuncs {
@@ -146,15 +151,36 @@ func withLiterals(fn *ssa.Function) []*ssa.Function {
 	return funcs
 }
 
-// param returns what parameter i of fn holds on entry: the object it points
-// to, the root's parameter bit, and for a Fiber context, the context.
+// literal returns the function of the region v refers to, if any.
+func (r *region) literal(v ssa.Value) *ssa.Function {
+	for {
+		switch x := v.(type) {
+		case *ssa.ChangeType:
+			v = x.X
+		case *ssa.MakeInterface:
+			v = x.X
+		case *ssa.MakeClosure:
+			v = x.Fn
+		case *ssa.Function:
+			if r.member[x] {
+				return x
+			}
+			return nil
+		default:
+			return nil
+		}
+	}
+}
+
+// param returns what param i of fn holds on entry: its own object, the root's
+// param bit, and the context itself when it's a Fiber ctx.
 func (r *region) param(fn *ssa.Function, i int, p *ssa.Parameter) info {
 	val := pointsTo(loc{obj: p})
 	if fn == r.root {
 		val.params = val.params.with(i)
 	}
 	if r.c.fiber.isContext(p.Type()) {
-		val.src = &source{name: p.Name(), pos: p.Pos(), kind: contextSource}
+		val.srcs = []*source{r.c.newSource(p.Name(), p.Pos(), contextSource)}
 	}
 	return val
 }
@@ -167,8 +193,8 @@ func (r *region) forEachInstr(f func(ssa.Instruction)) {
 	}
 }
 
-// nonEmpty reports whether the string v is never empty: a constant, or a
-// concatenation with one.
+// nonEmpty reports whether string v is never empty: a constant, or a concat
+// with one.
 func nonEmpty(v ssa.Value) bool {
 	switch v := v.(type) {
 	case *ssa.Const:
@@ -179,7 +205,7 @@ func nonEmpty(v ssa.Value) bool {
 	return false
 }
 
-// instrs yields the instructions of fn, block by block.
+// instrs yields fn's instructions in block order.
 func instrs(fn *ssa.Function) iter.Seq[ssa.Instruction] {
 	return func(yield func(ssa.Instruction) bool) {
 		for _, b := range fn.Blocks {
@@ -192,8 +218,8 @@ func instrs(fn *ssa.Function) iter.Seq[ssa.Instruction] {
 	}
 }
 
-// solve propagates what values hold until nothing changes. Everything only
-// grows, so this terminates. It reports false when it gave up at maxWork.
+// solve runs passes until nothing changes. Sets only grow, so it ends.
+// Returns false if it hit maxWork.
 func (r *region) solve() bool {
 	for r.changed = true; r.changed; {
 		r.changed = false
@@ -215,13 +241,13 @@ func (r *region) solve() bool {
 	return true
 }
 
-// maxWork bounds the memory locations a region looks at while it is solved.
-// Handlers and the libraries they call stay far below it; only large
-// generated functions, such as the compiler's rewrite rules, reach it.
+// maxWork caps the memory locations a region looks at. Handlers and their
+// libraries stay far below it; only huge generated code (the compiler's rewrite
+// rules) hits it.
 const maxWork = 250_000
 
-// dst returns what v holds, for adding to, or nil when v cannot reference
-// memory, as integers and booleans cannot.
+// dst returns v's info to add to, or nil if v can't reference memory (ints,
+// bools).
 func (r *region) dst(v ssa.Value) *info {
 	if !holdsRefs(v.Type()) {
 		return nil
@@ -241,8 +267,8 @@ func (r *region) flow(v ssa.Value, val info) {
 	}
 }
 
-// of returns what the value v may hold. The result is shared: callers that
-// add to it must join it into a value of their own.
+// of returns what v may hold. The result is shared, so copy it into your own
+// info before adding to it.
 func (r *region) of(v ssa.Value) info {
 	if cur, ok := r.vals[v]; ok {
 		return *cur
@@ -287,10 +313,9 @@ func (r *region) store(addr ssa.Value, step path, val info) {
 	}
 }
 
-// read adds to dst what a value of type typ, read at addr extended by step,
-// may hold, and reports whether dst changed. Only strings, byte slices and
-// contexts take on the request data of addr itself: a pointer stored in a
-// request object, like its *App, is not request memory.
+// read adds to dst what a typ read at addr+step may hold and reports whether
+// dst changed. Only strings, byte slices and contexts pick up addr's own request
+// data: a pointer kept in a request object, like its *App, isn't request memory.
 func (r *region) read(addr ssa.Value, step path, typ types.Type, dst *info) bool {
 	if dst == nil {
 		return false
@@ -304,15 +329,16 @@ func (r *region) read(addr ssa.Value, step path, typ types.Type, dst *info) bool
 		}
 		var got info
 		r.contents(at, &got)
-		if !carries(typ) || got.src != nil && got.src.kind == boundSource && !bindable(typ) {
-			got.taint = taint{} // a number, []int or time.Time bound from the request is a copy
+		// A number, []int or time.Time bound from the request is a copy.
+		if !carries(typ) || !bindable(typ) && slices.ContainsFunc(got.srcs, kindIs(boundSource)) {
+			got.taint = taint{}
 		}
 		if dst.join(got) {
 			changed = true
 		}
 		if external(at.obj) && typeHas(typ, 0, isPointerLike) {
-			// What a pointer of another frame's object points to is not known
-			// here, but it is reachable from that object.
+			// We can't see what another frame's pointer targets, but it's
+			// reachable from that object.
 			if dst.join(pointsTo(loc{obj: at.obj, path: at.path.then(derefPath)})) {
 				changed = true
 			}
@@ -320,9 +346,7 @@ func (r *region) read(addr ssa.Value, step path, typ types.Type, dst *info) bool
 	}
 	if holdsBytes(typ) || r.c.fiber.isContext(typ) {
 		t := a.taint
-		if t.src != nil && t.src.kind == parsedSource {
-			t.src = nil
-		}
+		t.srcs = slices.DeleteFunc(slices.Clone(t.srcs), kindIs(parsedSource))
 		if dst.taint.join(t) {
 			changed = true
 		}
@@ -330,15 +354,15 @@ func (r *region) read(addr ssa.Value, step path, typ types.Type, dst *info) bool
 	return changed
 }
 
-// load reads into v what reading addr, extended by step, yields.
+// load reads addr+step into v.
 func (r *region) load(v, addr ssa.Value, step path) {
 	if r.read(addr, step, v.Type(), r.dst(v)) {
 		r.changed = true
 	}
 }
 
-// external reports whether obj is memory the region did not create: a
-// package-level variable, what a parameter points to, or a call's result.
+// external reports whether obj is memory the region didn't create: a global,
+// a param's pointee, or a call result.
 func external(obj ssa.Value) bool {
 	switch obj.(type) {
 	case *ssa.Global, *ssa.Parameter, *ssa.Call:
@@ -348,9 +372,9 @@ func external(obj ssa.Value) bool {
 	}
 }
 
-// contents adds to dst what was stored at l: at l itself, at a location that
-// contains it, or inside the value at l (a field of a struct read whole), but
-// not behind a pointer stored there. It reports whether dst changed.
+// contents adds to dst what's stored at l, at a location containing it, or
+// inside it (a field of a struct read whole), but not behind a pointer stored
+// there. Reports whether dst changed.
 func (r *region) contents(l loc, dst *info) bool {
 	changed := false
 	r.work += len(r.mem[l.obj])
@@ -362,8 +386,8 @@ func (r *region) contents(l loc, dst *info) bool {
 	return changed
 }
 
-// reachValue is reach for the value v, remembered until the next pass, which
-// starts over whenever memory changed.
+// reachValue caches reach for v until the next pass, which restarts whenever
+// memory changed.
 func (r *region) reachValue(v ssa.Value) taint {
 	if t, ok := r.reached[v]; ok {
 		return t
@@ -373,14 +397,14 @@ func (r *region) reachValue(v ssa.Value) taint {
 	return t
 }
 
-// reach returns the request data held by val and by all memory reachable from
-// it. Given a handler, it leaves out data other handlers read: handlers
-// declared in one function are solved together, so what one stores in shared
-// memory also reaches the others.
+// reach returns the request data in val and all memory reachable from it.
+// With a handler it drops data other handlers read: handlers declared in one
+// func are solved together, so what one stores in shared memory reaches the
+// rest too.
 func (r *region) reach(val info, handler ast.Node) taint {
 	own := func(t taint) taint {
-		if handler != nil && t.src != nil && !readIn(handler, t.src) {
-			t.src = nil
+		if handler != nil {
+			t.srcs = slices.DeleteFunc(slices.Clone(t.srcs), func(s *source) bool { return !readIn(handler, s) })
 		}
 		return t
 	}
@@ -394,8 +418,8 @@ func (r *region) reach(val info, handler ast.Node) taint {
 	return t
 }
 
-// reachable yields the locations in pts and those reachable from them through
-// memory, each once.
+// reachable yields pts and everything reachable from them through memory,
+// each once.
 func (r *region) reachable(pts map[loc]bool) iter.Seq[loc] {
 	return func(yield func(loc) bool) {
 		seen := map[loc]bool{}
@@ -417,7 +441,7 @@ func (r *region) reachable(pts map[loc]bool) iter.Seq[loc] {
 	}
 }
 
-// stored yields what memory holds at l, under any path that overlaps it.
+// stored yields what memory holds at any path overlapping l.
 func (r *region) stored(l loc) iter.Seq[*info] {
 	return func(yield func(*info) bool) {
 		for at, cur := range r.mem[l.obj] {
@@ -428,8 +452,8 @@ func (r *region) stored(l loc) iter.Seq[*info] {
 	}
 }
 
-// shift moves every location of val by step: the address of a field or an
-// element of what val points to, through a pointer or slice of type ptrType.
+// shift moves each location in val by step, i.e. takes a field or element
+// address through a pointer or slice of type ptrType.
 func (r *region) shift(val info, step path, ptrType types.Type) info {
 	out := info{taint: val.taint}
 	want := pointee(ptrType)
@@ -447,7 +471,7 @@ func (r *region) shift(val info, step path, ptrType types.Type) info {
 	return out
 }
 
-// visit applies what instr does to the values and memory it touches.
+// visit applies instr's effect on values and memory.
 func (r *region) visit(instr ssa.Instruction) {
 	switch in := instr.(type) {
 	case *ssa.Phi:
@@ -470,7 +494,7 @@ func (r *region) visit(instr ssa.Instruction) {
 		r.flow(in, r.field(in.X, in.Field, pathOf(fieldStep, in.Field), in.Type()))
 	case *ssa.Index, *ssa.Range, *ssa.Slice, *ssa.ChangeType, *ssa.ChangeInterface,
 		*ssa.MakeInterface, *ssa.TypeAssert, *ssa.SliceToArrayPointer:
-		// The value is its first operand, or a part of it.
+		// The value is (part of) its first operand.
 		if v, ok := in.(ssa.Value); ok {
 			r.flow(v, r.of(*instr.Operands(nil)[0]))
 		}
@@ -483,7 +507,7 @@ func (r *region) visit(instr ssa.Instruction) {
 			r.flow(in, r.of(in.X))
 		}
 	case *ssa.BinOp:
-		// A concatenation returns its only non-empty operand as it is.
+		// A concat with one non-empty operand returns that operand as is.
 		if in.Op == token.ADD && isString(in.Type()) && !nonEmpty(in.X) && !nonEmpty(in.Y) {
 			r.flow(in, r.of(in.X))
 			r.flow(in, r.of(in.Y))
@@ -529,16 +553,15 @@ func (r *region) visit(instr ssa.Instruction) {
 	}
 }
 
-// result is what one result of a call may hold: as its value, and in the
-// memory it points to.
+// result is what one call result may hold, as a value and in the memory it
+// points to.
 type result struct {
 	val  info
 	held taint
 }
 
-// setResults spreads per-result information over a call's value, or over the
-// Extract instructions that take its results apart. A result that holds
-// request data in its memory points to the call as an object.
+// setResults spreads per-result info over a call's value or its Extracts. A
+// result holding request data in memory points to the call as an object.
 func (r *region) setResults(call *ssa.Call, results []result) {
 	if len(results) == 0 {
 		return
@@ -554,8 +577,8 @@ func (r *region) setResults(call *ssa.Call, results []result) {
 	}
 }
 
-// resultVal returns what result i of call holds as a value, pointing to the
-// call's memory for that result when it holds request data.
+// resultVal returns result i of call as a value, pointing at the call's
+// memory for it when it holds request data.
 func (r *region) resultVal(call *ssa.Call, i int, res result) info {
 	var val info
 	val.join(res.val)
@@ -567,9 +590,8 @@ func (r *region) resultVal(call *ssa.Call, i int, res result) info {
 	return val
 }
 
-// callResults returns what each result of the call may hold, and records what
-// the callee stores into memory its arguments point to. site is the call
-// instruction when it has a value.
+// callResults returns what each result may hold and records what the callee
+// stores through its args. site is the call when it has a value.
 func (r *region) callResults(call *ssa.CallCommon, site *ssa.Call) []result {
 	if b, ok := call.Value.(*ssa.Builtin); ok {
 		return r.builtin(b.Name(), call.Args, site)
@@ -593,7 +615,7 @@ func (r *region) callResults(call *ssa.CallCommon, site *ssa.Call) []result {
 	for i := range results {
 		results[i].val = r.fromArgs(call, s.Returns[i])
 		if slice, ok := sig.At(i).Type().Underlying().(*types.Slice); ok && !holdsRefs(slice.Elem()) {
-			continue // a generic callee copied plain values, like the bytes of a []byte
+			continue // a generic callee copied plain values, like a []byte's bytes
 		}
 		for j := range s.Holds[i].all() {
 			results[i].held.join(r.derive(call, r.reachValue(call.Args[j]), helperSource))
@@ -602,9 +624,9 @@ func (r *region) callResults(call *ssa.CallCommon, site *ssa.Call) []result {
 	return results
 }
 
-// storeFields stores the part of v at path step, of type typ and inside its
-// field k, at addr extended by step. A struct is stored one field at a time,
-// nested ones included, so a struct copied from another keeps them apart.
+// storeFields stores v's part at step (type typ, inside field k) at
+// addr+step. Structs go field by field, nested ones too, so a copied struct
+// keeps its fields apart.
 func (r *region) storeFields(addr, v ssa.Value, k int, step path, typ types.Type) {
 	st := structOf(typ)
 	switch {
@@ -622,7 +644,7 @@ func (r *region) storeFields(addr, v ssa.Value, k int, step path, typ types.Type
 	}
 }
 
-// fromArgs returns what a result holding data from the arguments in set holds.
+// fromArgs returns what a result fed by the args in set holds.
 func (r *region) fromArgs(call *ssa.CallCommon, set params) info {
 	var val info
 	for j := range set.all() {
@@ -632,10 +654,9 @@ func (r *region) fromArgs(call *ssa.CallCommon, set params) info {
 	return val
 }
 
-// field returns what the field of struct value x at path step, which starts
-// with field k, may hold, of type typ. It tells fields apart when x was loaded
-// from memory or returned by a callee whose summary does, and is all of x
-// otherwise.
+// field returns what field k of struct x, at path step, may hold as typ.
+// Fields are only told apart when x was loaded from memory or came from a
+// callee whose summary splits them; otherwise it's all of x.
 func (r *region) field(x ssa.Value, k int, step path, typ types.Type) info {
 	call, i := (*ssa.Call)(nil), 0
 	switch x := x.(type) {
@@ -664,9 +685,9 @@ func (r *region) field(x ssa.Value, k int, step path, typ types.Type) info {
 	return r.fromArgs(&call.Call, s.Fields[i][k])
 }
 
-// fields returns, for each struct result of the region's function, the
-// parameters each field may hold data from, when every return loads the
-// struct from memory, as returning a composite literal does.
+// fields returns, per struct result of root, the params each field may hold
+// data from. Only when every return loads the struct from memory, as returning
+// a composite literal does.
 func (r *region) fields() [][]params {
 	results := r.root.Signature.Results()
 	out := make([][]params, results.Len())
@@ -683,7 +704,7 @@ func (r *region) fields() [][]params {
 		for i, res := range ret.Results {
 			load, ok := res.(*ssa.UnOp)
 			if !ok || load.Op != token.MUL {
-				out[i] = nil // not a struct loaded from memory: fields unknown
+				out[i] = nil // not loaded from memory, fields unknown
 			}
 			if out[i] == nil {
 				continue
@@ -701,15 +722,8 @@ func (r *region) fields() [][]params {
 	return out
 }
 
-func structOf(t types.Type) *types.Struct {
-	if st, ok := t.Underlying().(*types.Struct); ok {
-		return st
-	}
-	return nil
-}
-
-// copied returns what append or copy, called with args, copies into the
-// elements of args[0], or nil when they cannot point to memory.
+// copied returns what append or copy puts into args[0]'s elements, or nil if
+// they can't point to memory.
 func (r *region) copied(args ...ssa.Value) *info {
 	if len(args) != 2 || !holdsRefs(elem(args[0].Type())) {
 		return nil
@@ -719,18 +733,18 @@ func (r *region) copied(args ...ssa.Value) *info {
 	return &elems
 }
 
-// builtin returns what the results of a call to a builtin may hold, and
-// applies what it does to memory.
+// builtin returns what a builtin call's results may hold and applies its
+// effect on memory.
 func (r *region) builtin(name string, args []ssa.Value, site *ssa.Call) []result {
 	if name == "ssa:wrapnilchk" || types.Unsafe.Scope().Lookup(name) != nil {
-		// ssa:wrapnilchk returns its argument, and unsafe.String, Slice and
-		// the like return views of the memory they are given.
+		// ssa:wrapnilchk returns its arg; unsafe.String, unsafe.Slice etc.
+		// return views of their input.
 		return []result{{val: r.of(args[0])}}
 	}
 	switch name {
 	case "append":
-		// The result is args[0]'s array, or a new one. s[:0:0] has no room, so
-		// appending to it always allocates, as slices.Clone does.
+		// Result is args[0]'s array or a new one. s[:0:0] has no room, so
+		// appending always allocates (that's how slices.Clone copies).
 		out := pointsTo(loc{obj: site})
 		if !emptyCap(args[0]) {
 			out.join(r.of(args[0]))
@@ -757,166 +771,8 @@ func (r *region) builtin(name string, args []ssa.Value, site *ssa.Call) []result
 	return nil
 }
 
-// copies reports whether a conversion yields new memory: all do except those
-// through unsafe.Pointer.
+// copies reports whether a conversion makes new memory; only unsafe.Pointer
+// ones don't.
 func copies(c *ssa.Convert) bool {
 	return !isUnsafePointer(c.X.Type()) && !isUnsafePointer(c.Type())
-}
-
-func isUnsafePointer(t types.Type) bool {
-	b, ok := t.Underlying().(*types.Basic)
-	return ok && b.Kind() == types.UnsafePointer
-}
-
-// holdsRefs reports whether a value of type t can point to memory. Values of
-// other types (numbers, booleans, structs of them) are copied on assignment.
-func holdsRefs(t types.Type) bool {
-	return typeHas(t, 0, func(t types.Type) bool { return isPointerLike(t) || isString(t) })
-}
-
-// carries reports whether a value of type t can hold request data, or point
-// to memory that does: anything but numbers, booleans and pointers to them.
-func carries(t types.Type) bool {
-	return typeHas(t, deep, func(t types.Type) bool {
-		switch u := t.Underlying().(type) {
-		case *types.Basic:
-			return u.Info()&types.IsString != 0 || u.Kind() == types.UnsafePointer
-		case *types.Slice:
-			return isByte(u.Elem())
-		case *types.Interface, *types.Signature:
-			return true
-		default:
-			return false
-		}
-	})
-}
-
-func isPointerLike(t types.Type) bool {
-	switch t.Underlying().(type) {
-	case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Signature, *types.Interface:
-		return true
-	default:
-		return isUnsafePointer(t)
-	}
-}
-
-// bindable reports whether the binder can put a string into a value of type
-// t through its exported fields, pointers, slices and maps. The binder sets
-// fields through reflection, so it never writes unexported ones, like those of
-// a time.Time. An interface or a type parameter can hold a string.
-func bindable(t types.Type) bool {
-	return typeHas(t, deep|exported, func(t types.Type) bool {
-		switch u := t.Underlying().(type) {
-		case *types.Slice:
-			return isByte(u.Elem())
-		case *types.Interface:
-			return true
-		default:
-			return isString(u)
-		}
-	})
-}
-
-// holdsBytes reports whether a value of type t can view a byte buffer
-// directly, as strings, byte slices and containers of them do, rather than
-// through a pointer or an interface. A type parameter may be a string.
-func holdsBytes(t types.Type) bool {
-	return typeHas(t, 0, func(t types.Type) bool {
-		if _, ok := t.(*types.TypeParam); ok || isString(t) {
-			return true
-		}
-		s, ok := t.Underlying().(*types.Slice)
-		return ok && isByte(s.Elem())
-	})
-}
-
-// look says what typeHas looks through besides arrays, slices, maps and
-// struct fields.
-type look uint8
-
-const (
-	deep     look = 1 << iota // what pointers and channels lead to
-	exported                  // only exported or embedded fields, the ones reflection sets
-)
-
-// typeHas reports whether pred holds for t, the elements of its arrays,
-// slices and maps, the keys of its maps or the fields of its structs, and
-// with deep, what its pointers and channels lead to.
-func typeHas(t types.Type, how look, pred func(types.Type) bool) bool {
-	seen := map[types.Type]bool{}
-	var has func(t types.Type) bool
-	has = func(t types.Type) bool {
-		if seen[t] {
-			return false
-		}
-		seen[t] = true
-		if pred(t) {
-			return true
-		}
-		switch u := t.Underlying().(type) {
-		case *types.Array:
-			return has(u.Elem())
-		case *types.Slice:
-			return has(u.Elem())
-		case *types.Map:
-			return has(u.Key()) || has(u.Elem())
-		case *types.Pointer:
-			return how&deep != 0 && has(u.Elem())
-		case *types.Chan:
-			return how&deep != 0 && has(u.Elem())
-		case *types.Struct:
-			for i := range u.NumFields() {
-				if f := u.Field(i); (how&exported == 0 || f.Exported() || f.Embedded()) && has(f.Type()) {
-					return true
-				}
-			}
-		case *types.Tuple:
-			for i := range u.Len() {
-				if has(u.At(i).Type()) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	return has(t)
-}
-
-// elem returns the element type of a slice, or of a type parameter whose
-// constraint is a single slice type, such as S ~[]E.
-func elem(t types.Type) types.Type {
-	u := t.Underlying()
-	if iface, ok := u.(*types.Interface); ok && iface.NumEmbeddeds() == 1 {
-		u = iface.EmbeddedType(0)
-		if union, ok := u.(*types.Union); ok && union.Len() == 1 {
-			u = union.Term(0).Type()
-		}
-		u = u.Underlying()
-	}
-	if s, ok := u.(*types.Slice); ok {
-		return s.Elem()
-	}
-	return types.Typ[types.Invalid]
-}
-
-const contextPath = "context"
-
-// isStdContext reports whether t is context.Context.
-func isStdContext(t types.Type) bool {
-	named, ok := types.Unalias(t).(*types.Named)
-	return ok && named.Obj().Name() == "Context" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == contextPath
-}
-
-func isError(t types.Type) bool {
-	return types.Identical(t, types.Universe.Lookup("error").Type())
-}
-
-func isByte(t types.Type) bool {
-	b, ok := t.Underlying().(*types.Basic)
-	return ok && b.Kind() == types.Byte
-}
-
-func isString(t types.Type) bool {
-	b, ok := t.Underlying().(*types.Basic)
-	return ok && b.Info()&types.IsString != 0
 }

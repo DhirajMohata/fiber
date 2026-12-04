@@ -1,6 +1,5 @@
-// Package fiber is the part of github.com/gofiber/fiber/v3 the tests use. The
-// analyzer takes its getters from a table, so only their names and types
-// matter here.
+// Package fiber stubs the parts of fiber/v3 the tests use. Getters come from
+// a table in the analyzer, so only names and types matter.
 package fiber
 
 import (

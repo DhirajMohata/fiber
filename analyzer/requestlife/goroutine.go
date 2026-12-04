@@ -9,25 +9,23 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// joined reports whether a goroutine started at instr with the given inputs
-// is joined: every path from instr to a return passes a join point for it, an
-// instruction waiting on something the goroutine can reach (see waitedOn).
-// The join points are:
+// joined reports whether a goroutine started at instr with these inputs is
+// waited for: every path from instr to a return passes a join point that waits
+// on something the goroutine can reach (see waitedOn). Join points:
 //
-//   - a barrier, which joins every goroutine: Wait, a callee that waits on
-//     its argument, Abandon on a Fiber context, or stopping a timer;
-//   - a receive, or the branch of a select case that receives, which joins
-//     one goroutine, so it counts only inside every loop instr is in;
-//   - the exit of a loop that waits and that instr is not in, when only its
-//     own test leads there (see drainExits);
-//   - a deferred barrier or an Abandon before instr, which holds at every
-//     return.
+//   - a barrier, which joins every goroutine: Wait, a callee that waits on its
+//     argument, Abandon on a Fiber context, or stopping a timer;
+//   - a receive, or a select case that receives, which joins one goroutine,
+//     so it only counts inside every loop instr is in;
+//   - the exit of a waiting loop instr is not in, reached only through the
+//     loop's own test (see drainExits);
+//   - a deferred barrier or an Abandon before instr, which holds at every return.
 //
-// The branch where the call that started the goroutine returned an error is
-// taken to leave none running, as exec.Cmd.Start cleans up after itself.
+// The branch where the starting call returned an error is assumed to leave
+// nothing running, as exec.Cmd.Start cleans up after itself.
 func (r *region) joined(instr ssa.Instruction, inputs []ssa.Value) bool {
 	if v, ok := instr.(ssa.Value); ok {
-		inputs = append(slices.Clip(inputs), v) // a channel a helper returns
+		inputs = append(slices.Clip(inputs), v) // e.g. a channel the helper returns
 	}
 	shared := r.objects(inputs...)
 	waits := func(in ssa.Instruction) bool { return overlap(r.joinOn(in), shared) }
@@ -51,25 +49,17 @@ func (r *region) joined(instr ssa.Instruction, inputs []ssa.Value) bool {
 		}
 		return true
 	}
-	// A receive joins one goroutine, so a path needs one for instr and one
-	// for each later go statement the channel also serves.
+	// One receive joins one goroutine: a path needs one for instr plus one per
+	// later go statement on the same channel.
 	later := laterGos(instr)
-	settles := func(in ssa.Instruction, got *int) bool {
-		recv, ok := in.(*ssa.UnOp)
-		if !waits(in) || ok && recv.Op == token.ARROW && !perGoroutine(in.Block()) {
-			return false
-		}
-		if !ok || recv.Op != token.ARROW {
-			return true
-		}
-		*got++
-		need := 1
+	need := func(recv ssa.Instruction) int {
+		n := 1
 		for _, g := range later {
-			if overlap(r.objects(append([]ssa.Value{g.Call.Value}, g.Call.Args...)...), r.joinOn(in)) {
-				need++
+			if overlap(r.objects(append([]ssa.Value{g.Call.Value}, g.Call.Args...)...), r.joinOn(recv)) {
+				n++
 			}
 		}
-		return *got >= need
+		return n
 	}
 	exits := drainExits(loops, start, func(in ssa.Instruction) bool { return waits(in) || r.collects(in, shared) })
 	type step struct {
@@ -84,7 +74,20 @@ func (r *region) joined(instr ssa.Instruction, inputs []ssa.Value) bool {
 		if rest == nil {
 			rest = cur.b.Instrs
 		}
-		if slices.ContainsFunc(rest, func(in ssa.Instruction) bool { return settles(in, &cur.got) }) || exits[cur.b] {
+		done := exits[cur.b]
+		for _, in := range rest {
+			if done || !waits(in) {
+				continue
+			}
+			switch recv, ok := in.(*ssa.UnOp); {
+			case !ok || recv.Op != token.ARROW:
+				done = true
+			case perGoroutine(in.Block()):
+				cur.got++
+				done = cur.got >= need(in)
+			}
+		}
+		if done {
 			continue
 		}
 		if _, ok := cur.b.Instrs[len(cur.b.Instrs)-1].(*ssa.Return); ok {
@@ -128,8 +131,8 @@ func laterGos(instr ssa.Instruction) []*ssa.Go {
 	return gos
 }
 
-// lasting reports whether instr, once it ran, joins at every return: a
-// deferred call runs there, and an abandoned context is never reused.
+// lasting reports whether instr, once run, joins at every return: defers run
+// there, and an abandoned context is never reused.
 func lasting(instr ssa.Instruction) bool {
 	if _, ok := instr.(*ssa.Defer); ok {
 		return true
@@ -138,14 +141,14 @@ func lasting(instr ssa.Instruction) bool {
 	return ok && calleeName(call.Common()) == "Abandon"
 }
 
-// doneMethod is the method of a context that returns its done channel.
+// doneMethod is the context method returning its done channel.
 const doneMethod = "Done"
 
 // blocks is a set of basic blocks.
 type blocks = map[*ssa.BasicBlock]bool
 
-// loopsOf returns the loops of fn by header: the blocks from which a jump
-// back to the header is reached without passing through it.
+// loopsOf maps each loop header in fn to its body: the blocks that reach a
+// jump back to the header without passing through it.
 func loopsOf(fn *ssa.Function) map[*ssa.BasicBlock]blocks {
 	loops := map[*ssa.BasicBlock]blocks{}
 	for _, h := range fn.Blocks {
@@ -167,13 +170,12 @@ func loopsOf(fn *ssa.Function) map[*ssa.BasicBlock]blocks {
 	return loops
 }
 
-// drainExits returns the blocks the loops that wait somewhere and that start
-// is not in exit to through their own test, one that counts the loop's
-// progress. Reaching one joins the goroutines started before the loop,
-// however the loop is lowered: it either ran to its end, as one receive per
-// goroutine does, or not at all, which every form of loop skips to the same
-// block. A return, or a break or goto on another condition, leaves early, so
-// an exit any other block of the loop also jumps to does not join.
+// drainExits returns the blocks that waiting loops (ones start is not in) exit
+// to through their own progress test. Reaching one joins the goroutines started
+// before the loop however it's lowered: the loop either ran to the end (one
+// receive per goroutine) or not at all, and every loop form skips to the same
+// block then. A return, or a break or goto on another condition, leaves early,
+// so an exit another block of the loop also jumps to doesn't join.
 func drainExits(loops map[*ssa.BasicBlock]blocks, start *ssa.BasicBlock, waits func(ssa.Instruction) bool) blocks {
 	exits := blocks{}
 	for h, body := range loops {
@@ -200,11 +202,10 @@ func drainExits(loops map[*ssa.BasicBlock]blocks, start *ssa.BasicBlock, waits f
 	return exits
 }
 
-// collects reports whether instr is a select that blocks until it receives
-// from one of the channels its function made, one of them in shared, as a
-// loop collecting the results of several goroutines does. A select with a
-// default, a send, or a channel from elsewhere, like a timer's or ctx.Done(),
-// can go on without a result.
+// collects reports whether instr is a blocking select that only receives from
+// channels its function made, one of them in shared, like a loop collecting
+// goroutine results. A default, a send, or an outside channel (a timer,
+// ctx.Done()) lets it go on without a result.
 func (r *region) collects(instr ssa.Instruction, shared map[ssa.Value]bool) bool {
 	sel, ok := instr.(*ssa.Select)
 	if !ok || !sel.Blocking {
@@ -222,9 +223,9 @@ func (r *region) collects(instr ssa.Instruction, shared map[ssa.Value]bool) bool
 	return hit
 }
 
-// counted reports whether test, a condition in the loop body, tracks the
-// loop's progress: it depends on a phi of the loop, the iterator of a range or
-// whether a drained channel is closed, and on no value the loop received.
+// counted reports whether test tracks the loop's progress: it depends on a
+// loop phi, a range iterator or a drained channel being closed, and on nothing
+// the loop received.
 func counted(test ssa.Value, body blocks) bool {
 	progress := false
 	seen := map[ssa.Value]bool{}
@@ -261,11 +262,9 @@ func counted(test ssa.Value, body blocks) bool {
 	return walk(test) && progress
 }
 
-// settled returns the successor of b that needs no wait for a goroutine
-// started at instr that can reach shared: the branch of a select case that
-// receives from a channel in shared, or the branch where instr returned a
-// non-nil error, since a call that fails is taken to leave no goroutine
-// running, as exec.Cmd.Start cleans up after itself.
+// settled returns the successor of b that needs no wait for instr's goroutine:
+// the branch of a select case receiving from shared, or the branch where instr
+// returned a non-nil error (a failed start leaves nothing running).
 func (r *region) settled(b *ssa.BasicBlock, instr ssa.Instruction, shared map[ssa.Value]bool) *ssa.BasicBlock {
 	cond, ok := b.Instrs[len(b.Instrs)-1].(*ssa.If)
 	if !ok {
@@ -290,8 +289,8 @@ func (r *region) settled(b *ssa.BasicBlock, instr ssa.Instruction, shared map[ss
 		if k < 0 || k >= len(sel.States) || sel.States[k].Dir != types.RecvOnly {
 			return nil
 		}
-		// The case waits for the goroutine, or is never ready, as a receive
-		// from c.Done() is: Fiber's Done returns nil.
+		// The case waits on the goroutine, or never fires (Fiber's Done
+		// returns nil).
 		if ch := sel.States[k].Chan; overlap(r.objects(ch), shared) || r.neverReady(ch) {
 			return b.Succs[0]
 		}
@@ -304,16 +303,15 @@ func (r *region) settled(b *ssa.BasicBlock, instr ssa.Instruction, shared map[ss
 }
 
 // barriers wait for every goroutine that can reach their receiver. Other Wait
-// methods, errgroup.Group's included, wait through one of them, as their
-// summaries say.
+// methods, errgroup's included, wait through these, as their summaries show.
 var barriers = map[[2]string]bool{
 	{"sync", "WaitGroup.Wait"}: true,
-	{"time", "Timer.Stop"}:     true, // the callback of time.AfterFunc never starts
+	{"time", "Timer.Stop"}:     true, // AfterFunc's callback never starts
 }
 
-// waitedOn returns what instr blocks on until another goroutine acts: the
-// channel of a receive, the receiver of a barrier, or the arguments a callee
-// waits on. Abandoning a Fiber context counts too.
+// waitedOn returns what instr blocks on until another goroutine acts: a
+// receive's channel, a barrier's receiver, the args a callee waits on, or an
+// abandoned Fiber context.
 func (r *region) waitedOn(instr ssa.Instruction) []ssa.Value {
 	switch in := instr.(type) {
 	case *ssa.UnOp:
@@ -351,8 +349,8 @@ func (r *region) waitedOn(instr ssa.Instruction) []ssa.Value {
 	return nil
 }
 
-// joinOn returns the objects instr waits on, as waitedOn says, or nil. It is
-// remembered, since memory no longer changes once the region is solved.
+// joinOn caches the objects instr waits on (see waitedOn), or nil. Caching is
+// safe because memory is fixed once the region is solved.
 func (r *region) joinOn(instr ssa.Instruction) map[ssa.Value]bool {
 	objs, ok := r.joins[instr]
 	if !ok {
@@ -364,8 +362,8 @@ func (r *region) joinOn(instr ssa.Instruction) map[ssa.Value]bool {
 	return objs
 }
 
-// neverDone reports whether the context v is never done by itself: a Fiber
-// context, or context.Background() or TODO().
+// neverDone reports whether context v never finishes on its own: a Fiber
+// context, context.Background() or TODO().
 func (r *region) neverDone(v ssa.Value) bool {
 	switch conv := v.(type) {
 	case *ssa.MakeInterface:
@@ -384,8 +382,8 @@ func (r *region) neverDone(v ssa.Value) bool {
 	return id == [2]string{contextPath, "Background"} || id == [2]string{contextPath, "TODO"}
 }
 
-// neverReady reports whether ch is the Done channel of a context that is never
-// done, which is nil.
+// neverReady reports whether ch is a never-done context's Done channel, which
+// is nil.
 func (r *region) neverReady(ch ssa.Value) bool {
 	done, ok := ch.(*ssa.Call)
 	if !ok || calleeName(&done.Call) != doneMethod {
@@ -397,13 +395,11 @@ func (r *region) neverReady(ch ssa.Value) bool {
 	return len(done.Call.Args) == 1 && r.neverDone(done.Call.Args[0])
 }
 
-// cancelOf returns the cancel function, and the variables holding it, that
-// goes with the context whose Done channel x is, when x is ctx.Done() for a
-// ctx from context.WithCancel or WithCancelCause on a parent that is never
-// done, like context.Background() or a Fiber context: receiving from it waits
-// for whoever calls cancel. A parent with a deadline can end it first, and
-// the context itself is not waited on, since a goroutine using it can still
-// be running when it is canceled.
+// cancelOf returns the cancel func, and the vars holding it, when x is
+// ctx.Done() for a WithCancel or WithCancelCause ctx on a never-done parent:
+// receiving from x waits for whoever calls cancel. A parent with a deadline
+// could end it first. ctx itself isn't waited on, since a goroutine using it
+// can still be running after cancel.
 func (r *region) cancelOf(x ssa.Value) []ssa.Value {
 	done, ok := x.(*ssa.Call)
 	if !ok || !done.Call.IsInvoke() || done.Call.Method.Name() != doneMethod {
@@ -437,10 +433,9 @@ func (r *region) cancelOf(x ssa.Value) []ssa.Value {
 	return cancel
 }
 
-// objects returns the values themselves and the objects they point to,
-// directly or through memory. A value counts as its own object, since a call
-// result, like the group errgroup.WithContext returns, points to no memory the
-// region knows.
+// objects returns the values and everything they point to. Each value is its
+// own object too, since a call result like errgroup.WithContext's group points
+// to no memory the region knows.
 func (r *region) objects(vals ...ssa.Value) map[ssa.Value]bool {
 	objs := map[ssa.Value]bool{}
 	pts := map[loc]bool{}
@@ -454,9 +449,8 @@ func (r *region) objects(vals ...ssa.Value) map[ssa.Value]bool {
 	return objs
 }
 
-// waits returns the parameters of the region's function it waits on itself,
-// not in a goroutine it starts, as a Close method that waits for its
-// goroutines does.
+// waits returns the root's params it waits on directly, not in a goroutine,
+// like a Close that waits for its workers.
 func (r *region) waits() params {
 	var set params
 	for instr := range instrs(r.root) {
@@ -481,36 +475,9 @@ func overlap(a, b map[ssa.Value]bool) bool {
 	return false
 }
 
-// readsNone reports whether call reads no request data from its operands: it
-// takes a length, or only checks a context for cancellation through its Done,
-// Err or Deadline method, as a Fiber context's ignore their receiver.
-func (r *region) readsNone(call *ssa.CallCommon) bool {
-	if b, ok := call.Value.(*ssa.Builtin); ok {
-		return b.Name() == "len" || b.Name() == "cap"
-	}
-	if !call.IsInvoke() || !isStdContext(call.Value.Type()) && !r.c.fiber.isContext(call.Value.Type()) {
-		return false
-	}
-	name := call.Method.Name()
-	return name == doneMethod || name == "Err" || name == "Deadline"
-}
-
-// calleeName returns the name of the function or method call invokes, or ""
-// when it is a function value.
-func calleeName(call *ssa.CallCommon) string {
-	if call.IsInvoke() {
-		return call.Method.Name()
-	}
-	if fn := call.StaticCallee(); fn != nil {
-		return fn.Name()
-	}
-	return ""
-}
-
-// readByCall returns the request data read by a goroutine started with call:
-// what the literal reads if it is one of the region, and otherwise what the
-// callee can reach from the arguments it reads and from the function value it
-// is called through.
+// readByCall returns the request data a goroutine started with call reads:
+// the literal's reads if it's in the region, else what the callee reaches from
+// the args it reads and from the func value.
 func (r *region) readByCall(call *ssa.CallCommon) taint {
 	if fn := r.literal(call.Value); fn != nil {
 		return r.readByLiteral(fn)
@@ -522,8 +489,8 @@ func (r *region) readByCall(call *ssa.CallCommon) taint {
 	return t
 }
 
-// readByArgs returns the request data a callee can reach from the arguments
-// it reads. A callee without a summary may read them all.
+// readByArgs returns the request data a callee reaches from the args it reads.
+// Without a summary, assume it reads them all.
 func (r *region) readByArgs(call *ssa.CallCommon) taint {
 	var t taint
 	s := r.calleeSummary(call)
@@ -535,10 +502,9 @@ func (r *region) readByArgs(call *ssa.CallCommon) taint {
 	return t
 }
 
-// unread returns the parameters of root that can carry request data but that
-// the region never reads: it only takes the addresses of their parts, stores
-// into them or reads numbers through them, as a method that locks a mutex
-// field does.
+// unread returns root's params that can carry request data but are never
+// read: only addressed, stored into, or read for numbers, like a method that
+// locks a mutex field.
 func (r *region) unread() params {
 	var read params
 	r.forEachInstr(func(instr ssa.Instruction) {
@@ -546,7 +512,7 @@ func (r *region) unread() params {
 		switch in := instr.(type) {
 		case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Phi, *ssa.Field, *ssa.Slice, *ssa.ChangeType,
 			*ssa.ChangeInterface, *ssa.MakeInterface, *ssa.TypeAssert, *ssa.SliceToArrayPointer, *ssa.Extract:
-			return // passes its operand on: what uses the result reads it
+			return // just passes its operand on
 		case *ssa.Index:
 			if isByte(in.Type()) {
 				read |= r.of(in.X).params // a byte of a string is data
@@ -558,7 +524,7 @@ func (r *region) unread() params {
 				read |= r.of(in.X).params // so is a byte of a []byte
 				return
 			case in.Op == token.MUL && !carries(in.Type()):
-				return // a number, as a mutex holds
+				return // a number, like a mutex's state
 			}
 		case *ssa.Store:
 			ops = []*ssa.Value{&in.Val}
@@ -594,7 +560,7 @@ func (r *region) unread() params {
 	return unread
 }
 
-// readByFunc returns the request data a function value run later reads.
+// readByFunc returns the request data a func value run later reads.
 func (r *region) readByFunc(v ssa.Value) taint {
 	if fn := r.literal(v); fn != nil {
 		return r.readByLiteral(fn)
@@ -602,31 +568,9 @@ func (r *region) readByFunc(v ssa.Value) taint {
 	return r.reachValue(v)
 }
 
-// literal returns the function of the region v refers to, if any.
-func (r *region) literal(v ssa.Value) *ssa.Function {
-	for {
-		switch x := v.(type) {
-		case *ssa.ChangeType:
-			v = x.X
-		case *ssa.MakeInterface:
-			v = x.X
-		case *ssa.MakeClosure:
-			v = x.Fn
-		case *ssa.Function:
-			if r.member[x] {
-				return x
-			}
-			return nil
-		default:
-			return nil
-		}
-	}
-}
-
-// readByLiteral returns the request data the instructions of fn and its literals
-// read. Parameters count only for fn itself, and nested handlers are skipped
-// since they run on their own. When the context itself is read, the result
-// names it rather than data read from it.
+// readByLiteral returns the request data fn and its literals read. Params only
+// count for fn itself, nested handlers are skipped since they run on their own,
+// and if the context itself is read the result names it.
 func (r *region) readByLiteral(fn *ssa.Function) taint {
 	var t taint
 	var ctx *source
@@ -653,8 +597,10 @@ func (r *region) readByLiteral(fn *ssa.Function) taint {
 				}
 				if in, ok := r.vals[*op]; ok {
 					t.join(in.taint)
-					if in.src != nil && in.src.kind == contextSource && in.src.better(ctx) {
-						ctx = in.src
+					for _, s := range in.srcs {
+						if s.kind == contextSource && s.better(ctx) {
+							ctx = s
+						}
 					}
 				}
 			}
@@ -665,7 +611,7 @@ func (r *region) readByLiteral(fn *ssa.Function) taint {
 	}
 	visit(fn)
 	if ctx != nil {
-		t.src = ctx
+		t.srcs = append(slices.DeleteFunc(slices.Clone(t.srcs), func(s *source) bool { return s.scope == ctx.scope }), ctx)
 	}
 	return t
 }

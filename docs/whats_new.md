@@ -1506,7 +1506,7 @@ The `github.com/gofiber/utils` module also introduces new helpers like `ParseInt
 
 ## ⏳ Request lifetime analyzer
 
-Most strings and byte slices read from a `Ctx` point into buffers that Fiber reuses after the handler returns. The new `requestlife` analyzer reports request data, or the context itself, that your code keeps past that point. It finds values stored in package-level variables, in variables declared outside the handler or in the receiver of a handler method, sent on long-lived channels or put in the app's `State`, or read by a goroutine nobody waits for or a callback that runs later, like the one `SendStreamWriter` takes. It follows values through helper functions too. Add it as a tool and run it standalone or through `go vet`:
+Most strings and byte slices you read from a `Ctx` point into buffers Fiber reuses once the handler returns. The new `requestlife` analyzer reports request data, or the context itself, that your code keeps past that point: in package-level or outer variables, a handler method's receiver, long-lived channels or the app's `State`, or in a goroutine nobody waits for or a callback that runs later, like the one `SendStreamWriter` takes. It follows values through helper functions too. Add it as a tool and run it on its own or through `go vet`:
 
 ```bash
 go get -tool github.com/gofiber/fiber/v3/cmd/fiberlint
@@ -1514,7 +1514,7 @@ go tool fiberlint ./...
 go vet -vettool=$(go tool -n fiberlint) ./...
 ```
 
-The analyzer is exported as `requestlife.Analyzer` from `github.com/gofiber/fiber/v3/analyzer/requestlife`. See the [Request Lifetime guide](./guide/request-lifetime.md) for what it reports and how to fix a finding.
+The analyzer is exported as `requestlife.Analyzer` from `github.com/gofiber/fiber/v3/analyzer/requestlife`. The [Request Lifetime guide](./guide/request-lifetime.md) covers what it reports and how to fix a finding.
 
 ## 🧩 Services
 

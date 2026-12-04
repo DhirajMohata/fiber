@@ -131,6 +131,7 @@ False positives:
 - a struct passed to a function is followed whole, so a helper that keeps one field gets reported if any field holds request data
 - same for a pointer your function returns: keeping a field of `parse(c)` that `parse` copied is reported when another field holds request data
 - fields are tracked separately four levels deep; below that, a nested struct's fields share one slot
+- sending request data to a worker on a package-level channel, even when the handler waits for its reply
 
 ### When a goroutine counts as waited for
 
@@ -139,6 +140,7 @@ False positives:
 - Outside a loop, each receive joins one goroutine. `go a(); go b(); <-res` is reported, since the slower one is still running.
 - A loop around a `select` whose cases all receive from channels the handler made works like a receiving loop. Otherwise only `select` cases that receive from such a channel count, so a timeout or `default` branch that returns is reported.
 - Receiving from `ctx.Done()` waits for a goroutine that can call the `cancel` from the same `context.WithCancel`, like a `defer cancel()` inside the goroutine, when the parent is never done by itself: `context.Background()`, `context.TODO()` or `c`. A context with a timeout or deadline, or one made from `c.Context()`, can be done first, so its `Done` doesn't count.
+- A helper that returns what its goroutine answers on, like a channel, leaves it to the caller: `<-start(c)` waits, `start(c)` alone is reported at the call.
 - Paths where the call that started the goroutine returned an error are skipped. The analyzer doesn't check that the goroutine actually sends or calls `Done`.
 
 ## Immutable apps

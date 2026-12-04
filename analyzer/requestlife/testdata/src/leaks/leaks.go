@@ -638,3 +638,18 @@ func siblings(app *fiber.App) {
 	app.Get("/a", func(c fiber.Ctx) error { queued = append(queued, c.Path()); return nil })   // want `c\.Path result outlives the request: stored in package-level variable queued`
 	app.Get("/b", func(c fiber.Ctx) error { queued = append(queued, c.Get("X")); return nil }) // want `c\.Get result outlives the request: stored in package-level variable queued`
 }
+
+// startLookup returns the channel its goroutine answers on, so callers decide.
+func startLookup(c fiber.Ctx) <-chan string { // want startLookup:"param 0 read by a goroutine that is never waited for"
+	ch := make(chan string, 1)
+	go func() { ch <- strings.Clone(c.Path()) }()
+	return ch
+}
+
+func lookups(app *fiber.App) {
+	app.Get("/waits", func(c fiber.Ctx) error { return c.SendString(<-startLookup(c)) })
+	app.Get("/drops", func(c fiber.Ctx) error {
+		startLookup(c) // want `data from context c outlives the request: passed to startLookup, where it is read by a goroutine that is never waited for`
+		return nil
+	})
+}

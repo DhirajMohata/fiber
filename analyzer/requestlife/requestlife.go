@@ -249,8 +249,12 @@ func (r *region) check(instr ssa.Instruction) {
 			}
 		}
 	case *ssa.Go:
-		if !r.joined(in, append([]ssa.Value{in.Call.Value}, in.Call.Args...)) {
-			r.leak(in, r.readByCall(&in.Call), escape{How: "read by a goroutine that is never waited for", Goroutine: true}, "")
+		if inputs := append([]ssa.Value{in.Call.Value}, in.Call.Args...); !r.joined(in, inputs) {
+			t := r.readByCall(&in.Call)
+			if t.params != 0 && r.returns(inputs) {
+				t.srcs = nil // the caller can wait on the result, so it decides
+			}
+			r.leak(in, t, escape{How: "read by a goroutine that is never waited for", Goroutine: true}, "")
 		}
 		r.checkCall(in)
 	case *ssa.MakeClosure:
@@ -258,6 +262,18 @@ func (r *region) check(instr ssa.Instruction) {
 	case ssa.CallInstruction:
 		r.checkCall(in)
 	}
+}
+
+// returns reports whether the root returns something a goroutine with these
+// inputs works on, like the channel it sends its result on.
+func (r *region) returns(inputs []ssa.Value) bool {
+	shared := r.objects(inputs...)
+	for _, b := range r.root.Blocks {
+		if ret, ok := b.Instrs[len(b.Instrs)-1].(*ssa.Return); ok && overlap(r.objects(ret.Results...), shared) {
+			return true
+		}
+	}
+	return false
 }
 
 // deletedOnReturn reports whether update's function deletes the key it sets

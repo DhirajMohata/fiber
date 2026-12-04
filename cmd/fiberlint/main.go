@@ -1,13 +1,16 @@
-// Command fiberlint runs Fiber's static analyzers.
+// Command fiberlint reports request data that outlives its handler (see
+// package github.com/gofiber/fiber/v3/analyzer/requestlife). Add it as a tool
+// of the module that uses Fiber, so it matches the Fiber version there:
 //
-// It reports request data that outlives its handler (see package
-// github.com/gofiber/fiber/v3/analyzer/requestlife). Run it on its own:
+//	go get -tool github.com/gofiber/fiber/v3/cmd/fiberlint
 //
-//	fiberlint ./...
+// Then run it on its own:
+//
+//	go tool fiberlint ./...
 //
 // or through go vet:
 //
-//	go vet -vettool=$(which fiberlint) ./...
+//	go vet -vettool=$(go tool -n fiberlint) ./...
 package main
 
 import (

@@ -36,6 +36,7 @@ Here's a quick overview of the changes in Fiber `v3`:
 - [🌎 Client package](#-client-package)
 - [🧰 Generic functions](#-generic-functions)
 - [🛠️ Utils](#utils)
+- [⏳ Request lifetime analyzer](#-request-lifetime-analyzer)
 - [🧩 Services](#-services)
 - [📃 Log](#-log)
 - [📦 Storage Interface](#-storage-interface)
@@ -1502,6 +1503,18 @@ curl "http://localhost:3000/header"
 Fiber v3 removes the built-in `utils` directory and now imports utility helpers from the separate [`github.com/gofiber/utils/v2`](https://github.com/gofiber/utils) module. See the [migration guide](#utils-migration) for detailed replacement steps and examples.
 
 The `github.com/gofiber/utils` module also introduces new helpers like `ParseInt`, `ParseUint`, `Walk`, `ReadFile`, and `Timestamp`.
+
+## ⏳ Request lifetime analyzer
+
+Most strings and byte slices read from a `Ctx` point into buffers that Fiber reuses after the handler returns. The new `requestlife` analyzer reports request data, or the context itself, that your code keeps past that point. It finds values stored in package-level variables, in variables declared outside the handler or in the receiver of a handler method, sent on long-lived channels or put in the app's `State`, or read by a goroutine nobody waits for or a callback that runs later, like the one `SendStreamWriter` takes. It follows values through helper functions too. Add it as a tool and run it standalone or through `go vet`:
+
+```bash
+go get -tool github.com/gofiber/fiber/v3/cmd/fiberlint
+go tool fiberlint ./...
+go vet -vettool=$(go tool -n fiberlint) ./...
+```
+
+The analyzer is exported as `requestlife.Analyzer` from `github.com/gofiber/fiber/v3/analyzer/requestlife`. See the [Request Lifetime guide](./guide/request-lifetime.md) for what it reports and how to fix a finding.
 
 ## 🧩 Services
 

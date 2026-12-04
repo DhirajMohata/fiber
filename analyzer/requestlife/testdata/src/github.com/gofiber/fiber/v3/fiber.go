@@ -1,5 +1,6 @@
 // Package fiber is the part of github.com/gofiber/fiber/v3 the tests use. The
-// analyzer only looks at the types and method names, never at these bodies.
+// analyzer takes its getters from a table, so only their names and types
+// matter here.
 package fiber
 
 import (
@@ -15,18 +16,17 @@ type Ctx interface {
 	context.Context
 	App() *App
 	Authorization() (scheme, credentials string)
+	Bind() *Bind
 	Body() []byte
 	Context() context.Context
 	Get(key string, defaultValue ...string) string
+	Hijack(handler fasthttp.HijackHandler)
 	Locals(key any, value ...any) any
 	Method(override ...string) string
-	Next() error
 	Params(key string, defaultValue ...string) string
 	Path(override ...string) string
 	Query(key string, defaultValue ...string) string
-	Req() Req
 	Request() *fasthttp.Request
-	RequestCtx() *fasthttp.RequestCtx
 	Res() Res
 	SendStreamWriter(streamWriter func(*bufio.Writer)) error
 	SendString(body string) error
@@ -38,21 +38,34 @@ type CustomCtx interface {
 	Abandon()
 }
 
-type Req interface {
-	Body() []byte
-	Get(key string, defaultValue ...string) string
-}
-
 type Res interface {
 	Body() []byte
-	Get(key string, defaultValue ...string) string
 }
 
-type App struct{ name string }
+type Bind struct{}
 
-func New() *App { return &App{} }
+func (b *Bind) All(out any) error { return nil }
 
-func (app *App) Get(path string, handlers ...Handler) {}
+func (b *Bind) Query(out any) error { return nil }
+
+func (b *Bind) Form(out any) error { return nil }
+
+func (b *Bind) WithoutAutoHandling() *Bind { return b }
+
+type State struct{}
+
+func (s *State) Set(key string, value any) {}
+
+func (app *App) State() *State { return &State{} }
+
+type App struct {
+	name     string
+	handlers []Handler
+}
+
+func (app *App) Get(path string, handlers ...Handler) {
+	app.handlers = append(app.handlers, handlers...)
+}
 
 func (app *App) GetString(s string) string { return s }
 

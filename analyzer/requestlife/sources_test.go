@@ -1,9 +1,11 @@
 package requestlife
 
 import (
+	"maps"
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -26,8 +28,6 @@ var notAliasing = map[string]string{
 	"ClientHelloInfo":          "connection lifetime, not recycled",
 	"Context":                  "the user context, documented to outlive the handler",
 	"CookieNames":              "copies the names",
-	"Deadline":                 "a zero time",
-	"Done":                     "a nil channel",
 	"Endpoint":                 "a route of the router",
 	"FullPath":                 "the path of a route of the router",
 	"FullURL":                  "copied out of a pooled buffer",
@@ -35,7 +35,6 @@ var notAliasing = map[string]string{
 	"GetCookies":               "copies every field",
 	"GetRouteURL":              "built in a fresh buffer",
 	"IP":                       "a fresh string unless TrustProxy reads it from a proxy header",
-	"IfModifiedSince":          "a parsed time",
 	"LocalAddr":                "connection lifetime",
 	"Locals":                   "whatever the handlers stored",
 	"Method":                   "one of the app's method names, or a copy",
@@ -43,15 +42,10 @@ var notAliasing = map[string]string{
 	"Port":                     "formatted, or a substring of the connection's address",
 	"Range":                    "parsed into fresh values",
 	"RemoteAddr":               "connection lifetime",
-	"Req":                      "a context: tracked by its type",
-	"Res":                      "a context: tracked by its type",
 	"Route":                    "a route of the router",
 	"RouteName":                "app lifetime",
 	"Scheme":                   "a constant",
-	"StartTime":                "a time value",
-	"Status":                   "a context: tracked by its type",
 	"String":                   "copied out of a pooled buffer", //nolint:usestdlibvars // Ctx.String, not constant.String
-	"Type":                     "a context: tracked by its type",
 	"Value":                    "whatever the handlers stored",
 }
 
@@ -62,9 +56,9 @@ func Test_GetterTables(t *testing.T) {
 		results map[string]lifetime
 		name    string
 	}{
-		{name: "Ctx", iface: reflect.TypeFor[fiber.Ctx](), results: contextResults},
-		{name: "Req", iface: reflect.TypeFor[fiber.Req](), results: requestResults},
-		{name: "Res", iface: reflect.TypeFor[fiber.Res](), results: responseResults},
+		{name: "Ctx", iface: reflect.TypeFor[fiber.Ctx](), results: contextGetters},
+		{name: "Req", iface: reflect.TypeFor[fiber.Req](), results: requestGetters},
+		{name: "Res", iface: reflect.TypeFor[fiber.Res](), results: responseGetters},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -76,18 +70,43 @@ func Test_GetterTables(t *testing.T) {
 				_, listed := tc.results[m.Name]
 				_, reviewed := notAliasing[m.Name]
 				if m.IsExported() && !listed && !reviewed && slices.ContainsFunc(slices.Collect(m.Type.Outs()), mayPoint) {
-					t.Errorf("%s.%s returns pointers: add it to the tables in sources.go or to notAliasing", tc.name, m.Name)
+					t.Errorf("%s.%s can return request memory: classify it in sources.go, or add it with a reason to notAliasing in sources_test.go", tc.name, m.Name)
 				}
 			}
 		})
 	}
-	for _, name := range []string{"DomainParam", "GetReqHeader", "Params", "Query"} {
-		require.Contains(t, functionResults, name)
+}
+
+// Test_FiberNames checks the other Fiber names the analyzer matches against the
+// real types, since the test stubs could drift from them.
+func Test_FiberNames(t *testing.T) {
+	t.Parallel()
+	names := map[reflect.Type][]string{
+		reflect.TypeFor[fiber.Ctx]():       {"Bind", "Hijack", "SendStreamWriter"},
+		reflect.TypeFor[fiber.CustomCtx](): {"Abandon"},
+		reflect.TypeFor[*fiber.App]():      {"GetBytes", "GetString"},
+		reflect.TypeFor[*fiber.Bind]():     slices.Collect(maps.Keys(bindMethods)),
+		reflect.TypeFor[*fiber.State]():    {"Set"},
+	}
+	for typ, methods := range names {
+		for _, name := range methods {
+			_, ok := typ.MethodByName(name)
+			require.True(t, ok, "%s has no method %s", typ, name)
+		}
 	}
 }
 
-// mayPoint reports whether a value of type t can hold a pointer.
+// The helpers in functionGetters, which reflection cannot look up by name.
+var _ = []any{fiber.DomainParam, fiber.GetReqHeader[string], fiber.Params[string], fiber.Query[string]}
+
+// mayPoint reports whether a value of type t can hold a pointer. Contexts are
+// tracked by their type, and times and done channels never point into a
+// request.
 func mayPoint(t reflect.Type) bool {
+	if t.Implements(reflect.TypeFor[fiber.Ctx]()) || t == reflect.TypeFor[fiber.Req]() || t == reflect.TypeFor[fiber.Res]() ||
+		t == reflect.TypeFor[time.Time]() || t == reflect.TypeFor[<-chan struct{}]() {
+		return false
+	}
 	switch t.Kind() {
 	case reflect.String, reflect.Slice, reflect.Map, reflect.Pointer, reflect.Interface,
 		reflect.Chan, reflect.Func, reflect.UnsafePointer:

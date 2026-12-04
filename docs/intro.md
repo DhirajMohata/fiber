@@ -176,6 +176,8 @@ app := fiber.New(fiber.Config{
 
 For details, see [Immutable](./api/fiber.md#immutable) in the configuration reference and the [GetString and GetBytes](./api/app.md#getstring) helpers.
 
+To find values that are kept past their handler, run the [`fiberlint`](./guide/request-lifetime.md) vet tool on your code.
+
 ## Explore the Ecosystem
 
 Fiber is more than the core module. When your application grows, these officially maintained building blocks are one import away:
